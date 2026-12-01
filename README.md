@@ -1,116 +1,106 @@
 # Project Prahari
-### *Distributed Rate Limiter & Machine Learning Abuse Gateway*
+### *Distributed Rate Limiter, ML Abuse Gateway & Security Command Center*
 
 ---
 
 ## 1. Overview & Objective
 
-**Project Prahari** is an intelligent, high-throughput, distributed API gateway and security proxy designed to protect backend systems, databases, and microservices from **volumetric DDoS attacks, malicious web scrapers, and quota abuse**.
+**Project Prahari** is a high-throughput distributed API gateway, reverse proxy, and security command center designed to protect backend services and APIs from **volumetric floods, credential/path scanning, and sub-threshold scraper abuse**.
 
-Traditional API gateways rely strictly on static threshold counters (e.g., *maximum 100 requests per minute*). While effective against primitive floods, static limiters fail against distributed botnets and scrapers that intentionally throttle their velocity just below fixed thresholds. 
-
-Prahari solves this by pairing **atomic, distributed sliding-window rate limiting** with **real-time, asynchronous Machine Learning (XGBoost) traffic classification** to dynamically identify, throttle, and blacklist abusive actors based on behavioural heuristics.
+Traditional rate limiters stop naive floods cleanly but miss distributed or low-rate scrapers that stay below static quotas. Prahari pairs an **atomic Redis Lua sliding-window limiter** and a **stateless Tier 1 probe guard** with an **asynchronous Tier 2 XGBoost behavioral engine**, a **configurable HTTP reverse proxy**, and a **real-time React Security Command Center**.
 
 ---
 
-## 2. Core Problem & Engineering Solutions
+## 2. Core Engineering Highlights
 
 | Challenge | Traditional Approach Flaw | Prahari Architecture Solution |
 | :--- | :--- | :--- |
-| **Concurrency & Race Conditions** | Multi-step read-modify-write calls to databases or caches cause quota leakage under high concurrency. | **Redis + Lua Scripting**: Atomic execution directly inside Redis memory via a Sliding Window Counter algorithm using Sorted Sets (`ZSET`). |
-| **Sub-Threshold Bot Traffic** | Smart bots rotate IPs or stay slightly below static rate limits while scraping data. | **Async ML Traffic Classification**: Asynchronously extracts behavioral signals (inter-arrival velocity, User-Agent heuristics, URL traversal depth) and scores traffic using XGBoost. |
-| **Large-Scale Log Ingestion** | Loading multi-gigabyte server log files directly into RAM crashes the process with Out-Of-Memory (OOM) errors. | **Chunked Streaming Pipeline**: A Python generator pipeline in `data_pipeline/log_parser.py` that processes logs in 10,000-line batches, maintaining a constant **$O(1)$ memory footprint**. |
+| **Concurrency & Race Conditions** | Multi-step read-modify-write cache checks leak quota under concurrent bursts. | **Atomic Redis + Lua (`scripts/rate_limit.lua`):** Sliding-window `ZSET` eviction, count, insert, and TTL happen inside one atomic Lua execution. |
+| **Sub-Threshold & Stealth Bot Abuse** | Smart scrapers throttle below fixed rate limits while probing or enumerating endpoints. | **Disjoint 2-Tier Screening:** Tier 1 enforces $O(1)$ blocks/quotas synchronously (`0 ms` ML latency); Tier 2 scores behavioral features asynchronously via `BackgroundTasks` and blacklists repeat offenders in Redis. |
+| **Multi-Worker Drift & Restarts** | In-memory caches go stale across worker processes, and runtime tweaks vanish on restart. | **Redis Persistence + Pub/Sub Control Plane:** Custom gateway rules persist in `gateway:config` and broadcast cache evictions/reloads across workers via `prahari:control_channel`. |
+| **Large-Scale Log Ingestion** | Loading multi-GB logs into RAM causes OOM crashes and loses progress on failure. | **$O(1)$ Streaming Pipeline (`data_pipeline/log_parser.py`):** 10,000-line chunked generator with bounded LRU IP state, CRC32 Write-Ahead Log, and atomic checkpoints (`--resume`). |
 
 ---
 
 ## 3. End-to-End System Architecture
 
-```
-                  ┌────────────────────────────────────────────────────────┐
-                  │                 Incoming HTTP Request                  │
-                  └───────────────────────────┬────────────────────────────┘
-                                              │
-                                              ▼
-                                 ┌─────────────────────────┐
-                                 │   FastAPI Gateway       │
-                                 └────────────┬────────────┘
-                                              │
-                                              ▼
-                                 ┌─────────────────────────┐
-                                 │   Redis + Lua Script    │
-                                 │  (Sliding Window Check) │
-                                 └────────────┬────────────┘
-                                              │
-                     ┌────────────────────────┴────────────────────────┐
-                     │                                                 │
-          [Quota Exceeded / Blocked]                             [Quota Valid]
-                     │                                                 │
-                     ▼                                                 ▼
-        ┌─────────────────────────┐                       ┌─────────────────────────┐
-        │ HTTP 429 Too Many Req   │                       │ Async ML Classification │
-        │ or HTTP 403 Forbidden   │                       │ (XGBoost Abuse Check)   │
-        └─────────────────────────┘                       └────────────┬────────────┘
-                                                                       │
-                                              ┌────────────────────────┴────────────────────────┐
-                                              │                                                 │
-                                         [Bot Detected]                                     [Benign]
-                                              │                                                 │
-                                              ▼                                                 ▼
-                                ┌───────────────────────────┐                     ┌───────────────────────────┐
-                                │ Add IP to Redis Blocklist │                     │ Proxy to Upstream Service │
-                                │ & Throttle Quotas         │                     │ Return HTTP 200 OK        │
-                                └───────────────────────────┘                     └───────────────────────────┘
+```mermaid
+flowchart TD
+    Client["Incoming HTTP Request"] --> Gateway["FastAPI Gateway Middleware"]
+
+    subgraph Tier1["Tier 1: Synchronous Early Gate (0 ms ML Latency)"]
+        Gateway --> BlockCheck{"In Redis blocklist:*?"}
+        BlockCheck -- "Yes" --> Resp403["HTTP 403 Forbidden"]
+        BlockCheck -- "No" --> RateCheck{"Redis Lua ZSET Quota Valid?"}
+        RateCheck -- "No" --> Resp429["HTTP 429 Too Many Requests"]
+        RateCheck -- "Yes" --> ProbeCheck{"Stateless Bot Probe (/.env, wp-login)?"}
+        ProbeCheck -- "Yes" --> Block403["Write blocklist:* and Return HTTP 403"]
+    end
+
+    ProbeCheck -- "No" --> Upstream["Proxy (/proxy/*) or API Route (/api/v1/*)"]
+
+    subgraph Tier2["Tier 2: Asynchronous Pure ML Engine (BackgroundTasks)"]
+        Upstream -. "Post-Response Telemetry" .-> Telemetry["Update Redis Behavioral State (velocity, 4xx/404, entropy)"]
+        Telemetry --> XGB["XGBoost 14-Feature Scoring (threshold = 0.7558)"]
+        XGB -- "requests >= 3 and score >= threshold" --> Blacklist["SETEX blocklist:* (Blocks Req #4+ at Tier 1)"]
+        XGB -- "Benign" --> EventLog["Log Event to Redis Ring Buffer & 10s Buckets"]
+    end
+
+    subgraph ControlPlane["Control Plane & Dashboard"]
+        UI["React Security Command Center (/traffic, /blocklist, /ml, /logs, /settings)"] --> AdminAPI["FastAPI Admin APIs (X-Admin-Key Auth)"]
+        AdminAPI --> RedisCfg["Persist gateway:config & Publish prahari:control_channel"]
+        RedisCfg -. "Live Cache Invalidation & Config Sync" .-> Gateway
+    end
+
+    subgraph Offline["Offline Data Pipeline (O(1) Streaming)"]
+        RawLogs["Multi-GB Server Logs"] --> Parser["log_parser.py (10k Chunks + WAL + Checkpoints)"]
+        Parser --> Trainer["train_model.py (Regularized XGBoost + PR Calibration)"]
+        Trainer -. "Exports Model Artifacts" .-> XGB
+    end
 ```
 
-### Request Lifecycle Breakdown
-1. **Request Ingestion:** The client sends an HTTP request to the FastAPI gateway.
-2. **Atomic Rate Limit Check:** FastAPI invokes a Redis Lua script passing the client's IP or API token. The script evaluates the sliding time window atomically.
-3. **Early Gate Evaluation:** If the client has exceeded their allowed quota or exists on the dynamic blocklist, an immediate `HTTP 429 Too Many Requests` or `HTTP 403 Forbidden` is returned.
-4. **Asynchronous ML Inspection:** Requests within quota proceed to upstream processing while their metadata (burst velocity, request rate, User-Agent anomaly score, URL path structure) is asynchronously fed to the XGBoost inference engine.
-5. **Dynamic Mitigation:** If the model flags the request as malicious/bot traffic, the client IP is dynamically written into the Redis blacklist with a timed expiration (TTL).
-6. **Response Proxy:** Legitimate requests are forwarded to the target backend service and returned with `HTTP 200 OK`.
+### Disjoint 2-Tier Request Lifecycle
+1. **Tier 1 — Synchronous Early Gate (Zero ML Latency):**
+   - Checks `blocklist:{identifier}` in Redis (`HTTP 403 Forbidden`).
+   - Enforces the per-worker short-circuit cache and executes `scripts/rate_limit.lua` (`ZREMRANGEBYSCORE` + `ZCARD` + `ZADD` + `PEXPIRE`, returning `HTTP 429 Too Many Requests` when exceeded).
+   - Runs `check_tier1_probe_guard` for stateless exploit signatures (automated bot UAs probing `/.env`, `/wp-login.php`, etc.).
+2. **Forward / Upstream Execution:**
+   - Legitimate requests execute `/api/v1/*` routes or forward via `/proxy/{path}` to the configured `UPSTREAM_BASE_URL` using a pooled `httpx.AsyncClient`.
+3. **Tier 2 — Asynchronous Pure ML Inspection (`BackgroundTasks`):**
+   - Runs post-response with **zero impact on user response latency**, reading/updating Redis sliding behavioral windows (`request_velocity`, `requests_per_ip`, `ip_4xx_ratio`, `ip_404_ratio`, `url_path_entropy`) once per request.
+   - Scores 14 features with XGBoost (`models/xgboost_abuse_model.json`, PR-calibrated `threshold = 0.7558`). Once `requests >= 3` (`ML_MIN_REQUESTS_FOR_BLOCK`) and `score >= threshold`, writes `blocklist:{identifier}` with TTL so Tier 1 stops Request `#4+` immediately.
 
 ---
 
-## 4. Key Engineering Modules
+## 4. Key Capabilities
 
-### 4.1. Atomic Sliding Window Counter (Redis + Lua)
-To prevent race conditions where concurrent requests slip through between reading and updating a counter, rate-limiting logic is executed entirely inside Redis via Lua scripts:
-* Utilizes Redis **Sorted Sets (`ZSET`)** with timestamps as scores.
-* Removes outdated timestamps older than the sliding window (`ZREMRANGEBYSCORE`).
-* Counts surviving elements (`ZCARD`).
-* If within quota, appends current timestamp (`ZADD`) and resets the key's TTL (`EXPIRE`).
-* Guaranteed atomic execution: No two requests can interleave during evaluation.
+### 4.1. FastAPI Gateway & Control Plane (`backend/`)
+- **Admin Dashboard API (`backend/routes/dashboard_api.py`):**
+  - `GET /api/stats` — Windowed throughput (`5m`, `15m`, `1h`), `200`/`429`/`403` totals, Redis memory, and XGBoost feature importances.
+  - `GET /api/blocklist`, `POST /api/blocklist`, `DELETE /api/blocklist/{ip}`, `DELETE /api/blocklist` — Full Redis TTL blocklist CRUD & bulk flush with multi-worker Pub/Sub cache invalidation.
+  - `GET /api/ml/telemetry` — Offline evaluation report, live p50/p99 ML inference latency, 5-bucket score histogram, and recent ML verdicts.
+  - `GET /api/logs/recent` — Bounded 500-event Redis log buffer + `data/*.ckpt.json` batch pipeline checkpoint status.
+  - `GET /api/settings`, `PATCH /api/settings`, `POST /api/settings/reset` — Live tuning and Redis persistence (`gateway:config`) of sliding-window quotas, XGBoost confidence thresholds, and `upstream_base_url`.
+- **Optional Admin Auth:** Set `ADMIN_API_KEY` in `.env` to protect all `/api/*` dashboard endpoints behind timing-safe `X-Admin-Key` / `Authorization: Bearer` validation (plus an in-UI unlock prompt when enabled).
+- **Configurable Reverse Proxy (`backend/routes/api.py`):** `/proxy` and `/proxy/{path:path}` forward protected traffic to `UPSTREAM_BASE_URL` (stripping hop-by-hop headers, forwarding `X-Forwarded-For`, returning `503`/`502` cleanly if unconfigured or unreachable).
 
-### 4.2. Memory-Optimized Data Pipeline (`data_pipeline/`)
-Training the abuse classification model requires parsing massive web server log files. The pipeline is built with strict memory efficiency:
-* **Multi-Format Support:** Ingests Apache Access logs (Combined format), Apache Error logs, and Linux system logs (`syslog`).
-* **Streaming Generator:** Implements `read_logs_chunked()` using Python generators to read 10,000 lines per batch, keeping RAM consumption constant regardless of file size ($O(1)$ space complexity).
-* **Data Sanitization:** Automatically removes duplicate records, eliminates zero-variance columns, and imputes missing numeric values with medians.
+### 4.2. Streaming Log Pipeline & ML Training (`data_pipeline/`)
+- **Multi-Format Parser (`data_pipeline/log_parser.py`):** Supports `apache_access`, `apache_error`, and `linux` syslog formats in constant $O(1)$ memory (`10,000`-line chunks), backed by bounded `IPStateTracker` (`OrderedDict` LRU), CRC32-protected Write-Ahead Logging, and `--resume` checkpoint recovery.
+- **Regularized XGBoost Trainer (`data_pipeline/train_model.py`):** 5-fold IP-disjoint cross-validation, L1/L2 regularization (`reg_alpha=2.0`, `reg_lambda=8.0`, `max_depth=4`), PR-curve threshold calibration (`models/feature_metadata.json`), and evaluation report export (`models/evaluation_metrics.json`).
 
-### 4.3. Behavioral Feature Engineering
-The data pipeline extracts high-signal features that distinguish automated abuse from human navigation:
-
-| Feature Name | Computation Logic | Security / Abuse Signal |
-| :--- | :--- | :--- |
-| `request_velocity` | `groupby('ip')['timestamp'].diff()` | Measures time delta between successive requests. Sub-millisecond intervals indicate automated scripts. |
-| `requests_per_ip` | `groupby('ip')['ip'].transform('count')` | Aggregates volume density per IP address within the observation period. |
-| `is_bot_ua` | Regex match (`bot\|crawler\|spider\|scraper\|python\|curl\|wget`) | Identifies non-browser HTTP clients and known scrapers. |
-| `is_mobile_ua` | Regex match (`mobile\|android\|iphone`) | Differentiates mobile browser clients from server scripts. |
-| `url_depth` | Slash count in `url_path` | Measures directory traversal and API endpoint depth. |
-| `has_query` | Query parameter detection (`?`) | Detects parameter fuzzing and dynamic search queries. |
-| `is_static` | File extension match (`.css`, `.js`, `.png`, etc.) | Distinguishes static asset fetching from heavy dynamic endpoint abuse. |
+### 4.3. Security Command Center (`dashboard/`)
+Built with **React 19, TypeScript, Tailwind CSS v4, and `@componentry`** (`MagneticDock` matte dock, `AsciiFlow`, `KineticTextReveal`, `FlippingWordSwap`) across 6 code-split URL routes (`/` Home & interactive Mermaid Architecture, `/traffic`, `/blocklist`, `/ml`, `/logs`, `/settings`):
+- Includes `5m`/`15m`/`1h` window switching, `Live · 2s` polling toggle, isolated **Live Gateway Test Harness** (`Send 10x Ping` / `Simulate 404 Scan` / `Copy curl`), manual/bulk blocklist controls, upstream proxy configuration, and **Reset to Recommended**.
 
 ---
 
 ## 5. Technology Stack
 
-* **API Gateway & Routing:** [FastAPI](https://fastapi.tiangolo.com/) (Python) — High-throughput asynchronous ASGI web framework.
-* **Distributed State & TTL Store:** [Redis](https://redis.io/) — In-memory caching, TTL expiration, and Sorted Sets.
-* **Atomic Concurrency Engine:** [Lua](https://www.lua.org/) — Server-side script execution in Redis to eliminate race conditions.
-* **Machine Learning & Data Processing:** [Pandas](https://pandas.pydata.org/), [Scikit-learn](https://scikit-learn.org/), [XGBoost](https://xgboost.readthedocs.io/) — Feature engineering, data sanitization, and tabular classification.
-* **Load Testing & Benchmarking:** [k6](https://k6.io/) — Simulates 10,000+ concurrent connections to validate rate limiters under extreme load.
-* **Traffic Monitoring Dashboard:** [React](https://react.dev/) — Cyber-security command center UI for visualizing allowed, throttled, and blocked traffic in real time.
+- **Gateway & Reverse Proxy:** FastAPI, Uvicorn, `httpx`, Pydantic
+- **Distributed State, Persistence & Pub/Sub:** Redis 7.x (`redis.asyncio`) + Atomic Lua (`scripts/rate_limit.lua`)
+- **ML & Data Pipeline:** XGBoost, Scikit-learn, Pandas, NumPy
+- **Frontend Dashboard:** React 19, Vite 8 (Rolldown code-splitting), TypeScript, Tailwind CSS v4, `@componentry`
+- **Verification & Load Testing:** `pytest` (`32` unit & live-Redis integration tests), `k6` (`scripts/load_test.js`)
 
 ---
 
@@ -119,58 +109,84 @@ The data pipeline extracts high-signal features that distinguish automated abuse
 ```text
 Prahari/
 ├── backend/
-│   ├── main.py                 # FastAPI gateway entry point
-│   ├── routes/                 # Endpoint proxying and route handlers
-│   ├── redis_client/           # Redis connection pooling & Lua script loader
-│   └── ml_integration/         # XGBoost model inference wrapper
+│   ├── config.py                    # Env config (Redis, quotas, ML, ADMIN_API_KEY, UPSTREAM_BASE_URL)
+│   ├── main.py                      # FastAPI lifespan (Redis, XGBoost, Pub/Sub sync, httpx proxy client)
+│   ├── middleware/
+│   │   └── rate_limiter.py          # Tier 1 gate, local 429 cache, Lua limiter & Tier 2 BackgroundTasks hook
+│   ├── ml_integration/
+│   │   ├── detector.py              # XGBoost 14-feature inference wrapper
+│   │   └── redis_telemetry.py       # Tier 1 probe guard, Tier 2 Redis telemetry & event ring buffer
+│   ├── redis_client/
+│   │   ├── client.py                # Async Redis pool & Lua EVALSHA runner
+│   │   └── control_plane.py         # gateway:config Redis persistence & prahari:control_channel Pub/Sub
+│   └── routes/
+│       ├── api.py                   # /health, /api/v1/* test/status routes, /proxy/{path} reverse proxy
+│       └── dashboard_api.py         # /api/* Command Center endpoints + require_admin_auth
 ├── data_pipeline/
-│   ├── log_parser.py           # Multi-format chunked log parser & feature extractor
-│   ├── train_model.py          # XGBoost model training and evaluation script
-│   └── data/                   # Raw and processed CSV data files
+│   ├── generate_sample_logs.py      # Synthetic human vs. bot traffic generator
+│   ├── log_parser.py                # O(1) chunked log parser with WAL & checkpointing
+│   └── train_model.py               # Regularized XGBoost training + PR threshold calibration
+├── models/                          # Trained XGBoost JSON/PKL, feature_metadata.json, evaluation_metrics.json
 ├── scripts/
-│   ├── rate_limit.lua          # Atomic Sliding Window Lua script for Redis
-│   └── load_test.js            # k6 high-concurrency benchmark script
-├── dashboard/                  # React dashboard for real-time monitoring
-│   └── src/
-├── Architecture.md             # Detailed system flow specifications
-├── Design.md                   # UI / Dashboard theme and aesthetic guidelines
-├── DEVLOG.md                   # Chronological engineering log
-└── requirements.txt            # Python dependencies
+│   ├── rate_limit.lua               # Atomic Sliding Window Lua script for Redis ZSETs
+│   └── load_test.js                 # k6 multi-scenario concurrency & abuse benchmark
+├── dashboard/                       # Vite + React 19 + TypeScript + Tailwind v4 Security Command Center
+├── tests/                           # 32 pytest unit & live-Redis integration tests
+├── .env.example                     # Sample environment configuration
+├── Architecture.md                  # System flow & multi-worker control plane specs
+├── Design.md                        # Matte Charcoal editorial UI design tokens & layout
+├── Phases.md                        # Phase 1–4 roadmap & verification status
+├── RUNBOOK.md                       # Full-stack startup, parser, training & testing commands
+└── DEVLOG.md                        # Chronological engineering journal
 ```
 
 ---
 
-## 7. Getting Started
+## 7. Quick Start
 
 ### Prerequisites
-* Python 3.10+
-* Redis 7.x (Local or Docker)
-* Node.js 18+ (For Dashboard)
+- Python 3.11+ (`.venv` recommended)
+- Redis 7.x (local WSL2 or Docker: `docker run -d --name prahari-redis -p 6379:6379 redis:7-alpine`)
+- Node.js 18+
 
-### Installation
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/MayurRajeshKeni/Prahari.git
-   cd Prahari
-   ```
-
-2. **Set up Python virtual environment:**
-   ```bash
-   python -m venv .venv
-   # Windows:
-   .venv\Scripts\activate
-   # Linux/macOS:
-   source .venv/bin/activate
-   ```
-
-3. **Install dependencies:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-### Running the Log Parser
-To parse a raw web server log file into an ML-ready CSV with extracted features:
+### 1. Configure & Install Backend
 ```bash
-python data_pipeline/log_parser.py <path_to_raw_log> <output_csv_path> --type apache_access
+git clone https://github.com/MayurRajeshKeni/Prahari.git
+cd Prahari
+
+python -m venv .venv
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+# Linux/macOS:        source .venv/bin/activate
+
+pip install -r requirements.txt
+cp .env.example .env
 ```
-*Supported `--type` options:* `apache_access`, `apache_error`, `linux`.
+
+### 2. Start Redis, FastAPI Gateway & React Dashboard
+```bash
+# Terminal 1: Ensure Redis is running on localhost:6379
+redis-cli ping
+
+# Terminal 2: Start FastAPI Gateway (hot-reload enabled)
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+
+# Terminal 3: Start React Command Center (http://localhost:5173)
+cd dashboard
+npm install
+npm run dev
+```
+
+### 3. Run Tests & Frontend Build
+```bash
+# Full backend unit + live-Redis integration test suite (32 tests)
+python -m pytest -v
+
+# Frontend TypeScript check, Vite production build & linter
+npm --prefix dashboard run build
+npm --prefix dashboard run lint
+
+# Optional k6 load test (requires k6 installed)
+k6 run scripts/load_test.js
+```
+
+See [RUNBOOK.md](./RUNBOOK.md) for log parsing (`data_pipeline/log_parser.py`), model retraining (`data_pipeline/train_model.py`), and environment variable details.

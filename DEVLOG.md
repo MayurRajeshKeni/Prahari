@@ -143,3 +143,145 @@ While Redis is the primary state store (precluding traditional database cache mi
 
 **Q:** How does in-memory short-circuiting prevent Redis event loop starvation?  
 **A:** Once Redis rejects a client and assigns a `retry_after` duration, FastAPI caches that block timestamp locally in RAM. All subsequent burst requests from that client are rejected with HTTP 429 directly in Python, saving thousands of network calls and Lua executions on Redis.
+
+---
+
+# Development Log - Session 2026-12-01
+
+## 1. What Was Built Today (High-Level Summary)
+Upgraded the log ingestion pipeline (`data_pipeline/log_parser.py`) from in-memory batch buffering to true $O(1)$ streaming CSV persistence backed by DBMS-style durability primitives and stateful cross-chunk behavioral features:
+1. **True Streaming CSV Persistence:** Replaced `all_chunks` accumulation in `process_logs()` with incremental per-chunk CSV appending and byte-offset tracking (`read_logs_chunks_with_offsets()`).
+2. **Immediate-Update Write-Ahead Log (`WriteAheadLog`):** Logs LSN-ordered `WRITE_CHUNK` records (byte offsets, schema columns, CSV payload, `zlib.crc32` checksum) and `fsync`s the WAL before mutating the output CSV, then writes a `COMMIT` record after the CSV is `fsync`ed.
+3. **Atomic Checkpoints & Crash Recovery (`CheckpointManager`):** Persists checkpoints atomically via temp-file + `os.fsync()` + `os.replace()` every `--checkpoint-interval` chunks, truncates the WAL, and supports `--resume` recovery (including tearing-safe output truncation + WAL redo and log tailing).
+4. **Cross-Chunk Stateful Behavioral Signals (`IPStateTracker`):** Added a bounded LRU per-IP tracker (`max_ips=10000`, `url_window=64`) serialized across checkpoints and WAL deltas to compute continuous `request_velocity` and `requests_per_ip`, cumulative `ip_4xx_ratio` and `ip_404_ratio`, and sliding-window Shannon `url_path_entropy`.
+5. **Leak-Free Ground-Truth Labeling & Retraining (`generate_sample_logs.py`, `train_model.py`):** Removed deterministic feature-based heuristic labeling from `train_model.py`. Updated `generate_sample_logs.py` to generate 4 traffic personas (including bursty asset-loading humans and slow-and-low enumeration bots with spoofed UAs) alongside external actor labels (`access_labels.csv`), switched `train_model.py` to IP-disjoint `StratifiedGroupKFold`, and retrained the 14-feature XGBoost model (`models/`).
+6. **Automated Durability, Feature & Training Tests (`tests/test_log_parser.py`, `tests/test_train_model.py`):** Added 9 new tests verifying WAL/checkpoint recovery, cross-chunk IP state, error ratios, URL entropy, external label enforcement, and IP-disjoint train/test splitting.
+7. **Phase 2 Live Redis Integration (`WSL2 Ubuntu`, `.env`, `tests/test_redis_integration.py`):** Installed and launched `redis-server` in WSL2 Ubuntu, configured `.env`, added live Redis + Lua integration tests (verifying `/health`, `/api/v1/quota`, `HTTP 429` + `2s` window recovery, and `40` concurrent requests with zero race-condition leakage), and probed a live Uvicorn gateway (`23/23` tests passing).
+
+## 2. Significance & Engineering Purpose
+Previously, `read_logs_chunked()` streamed 10,000-line batches, but `process_logs()` still collected all chunks into a list (`all_chunks`) and held the entire dataset in RAM before writing a single CSV at the end ($O(N)$ memory, zero crash resilience). By streaming directly to disk under an **Immediate-Update WAL + Checkpoint** protocol:
+- Multi-gigabyte log files now execute in true **$O(1)$ memory**.
+- Process crashes or power loss mid-write cannot leave torn/duplicate rows in the output CSV.
+- Long-running ingestion jobs can resume from the last durable byte offset (`--resume`) or tail newly appended log lines without reprocessing earlier chunks.
+
+## 3. Core Code Concepts Explained Simply
+
+**Key Functions/Methods:**
+- `read_logs_chunks_with_offsets()` — Reads raw log files in binary mode (`'rb'`) using `readline()` so `f.tell()` returns exact byte offsets for checkpointing and seeking on resume.
+- `WriteAheadLog` — Appends `WRITE_CHUNK` (with CRC32) and `COMMIT` records to `<output>.wal.jsonl` with `os.fsync()`, and discards incomplete/corrupted WAL tail records on startup.
+- `CheckpointManager` — Atomically writes `<output>.ckpt.json` via a `.tmp` file + `os.fsync()` + `os.replace()`.
+- `_recover_from_checkpoint_and_wal()` — Loads the last checkpoint and replays (`REDO`) any uncommitted `WRITE_CHUNK` WAL records by truncating the CSV to `output_offset` before re-writing.
+- `IPStateTracker` — Bounded LRU (`OrderedDict`, `max_ips=10000`) maintaining continuous `request_velocity`, `requests_per_ip`, `ip_4xx_ratio`, `ip_404_ratio`, and sliding-window Shannon `url_path_entropy` across chunk boundaries and crash recovery.
+
+**Time & Space Complexity:**
+- **Time Complexity:** $O(N)$ linear scan over $N$ log lines, with $O(\text{uncheckpointed WAL})$ recovery time on restart.
+- **Space Complexity:** $O(C)$ where $C = 10,000$ lines per chunk ($O(1)$ relative to total file size), plus bounded WAL disk space that resets on every checkpoint.
+
+**Why Not the Naive Way?**
+Simply appending chunks directly to a CSV without a WAL or checkpoint causes **torn writes** (half-written lines) and **duplicate rows** if the process crashes between writing the CSV and saving progress. Using Immediate-Update WAL with `output_offset` truncation guarantees all-or-nothing chunk durability without buffering the whole file in RAM.
+
+## 4. Viva / Interview Quick-Check
+
+**Q:** Is this pipeline using an **Immediate Update** or **Deferred (Delayed) Update** WAL protocol?  
+**A:** **Immediate Update**, because each chunk is written and `fsync`ed directly to `output.csv` *after* its `WRITE_CHUNK` WAL record is `fsync`ed, but *before* its `COMMIT` record is written to the WAL.
+
+**Q:** Immediate Update usually requires both UNDO and REDO—why doesn't this pipeline store old-value UNDO images?  
+**A:** Because CSV ingestion is strictly **append-only** at `output_offset`. Recording the pre-chunk byte length (`output_offset`) lets recovery undo any torn/uncommitted write simply by calling `truncate(output_offset)` before replaying the `WRITE_CHUNK` payload (`REDO`).
+
+**Q:** Why does `read_logs_chunks_with_offsets()` open the file in binary mode (`'rb'`) with `readline()` instead of iterating `for line in f:` in text mode?  
+**A:** In Python, iterating a text file with `for line in f:` uses internal read-ahead buffering that disables `f.tell()` (`OSError`), and newline translation makes byte offsets unreliable; binary `readline()` keeps `f.tell()` exact across Windows and Linux.
+
+---
+
+# Development Log - Session 2026-12-01 (Phase 3: ML Integration & Dynamic Mitigation)
+
+## 1. What Was Built Today (High-Level Summary)
+Connected the trained 14-feature XGBoost model to the live FastAPI gateway so abusive clients are detected asynchronously and dynamically blacklisted in Redis:
+1. **Model Loader & Zero-DataFrame Inference (`backend/ml_integration/detector.py`):** Implemented `AbuseDetector.load()` to load `models/xgboost_abuse_model.json` and `models/feature_metadata.json` into `app.state.ml_detector` once on startup (`backend/main.py`), scoring traffic directly via `numpy` `float32` vectors.
+2. **Distributed Redis Telemetry & Dynamic Blocklist (`backend/ml_integration/redis_telemetry.py`):** Tracks per-identifier `request_velocity`, `requests_per_ip`, `ip_4xx_ratio`, `ip_404_ratio`, and a 64-URL sliding window (`url_path_entropy`) inside Redis hashes/lists with TTL, and blacklists flagged IPs via `SETEX blocklist:{identifier}`.
+3. **Disjoint Two-Tier Gateway Lifecycle Integration (`backend/middleware/rate_limiter.py`, `backend/routes/api.py`):** Separated screening into two strictly disjoint layers:
+   - **Tier 1 (Synchronous Pre-Request Gate, 0 ML latency):** Checks Redis `blocklist:{identifier}` (`HTTP 403`), enforces Redis Lua sliding-window rate limits (`HTTP 429`), and runs a stateless signature probe guard (`check_tier1_probe_guard`) blocking automated bot UAs probing sensitive exploit paths (`/.env`, `/.git`, `/wp-login.php`, etc.) on Request #1 *before* `call_next` — with zero Redis behavioral reads and zero ML inference.
+   - **Tier 2 (Asynchronous Post-Response Pure ML Engine, `BackgroundTasks`):** Runs **once** per allowed request after the response is sent, reading/updating Redis behavioral state (`ml_stats`, `ml_urls`) once and scoring the full 14-feature vector with pure XGBoost at calibrated `threshold=0.7558`. Stealthy bots flagged on Request #3+ are written to `blocklist:{identifier}` so Tier 1 blocks Request #4+ immediately.
+   - Added ML readiness to `/health` and monitoring telemetry at `/api/v1/security/status`.
+4. **Regularized Training & PR-Curve Threshold Calibration (`generate_sample_logs.py`, `train_model.py`):** Added 200-OK enumeration scrapers and ~8% benign 404 noise; added L1/L2 penalties (`reg_alpha=2.0`, `reg_lambda=8.0`), `min_child_weight=8`, `gamma=0.5`, `max_depth=4`, `early_stopping_rounds=20`, optional `--booster dart`, 5-fold IP-disjoint CV (`1.0000` mean ROC-AUC), and data-driven PR-curve threshold calibration (`threshold=0.7558`), distributing feature importance across `is_static` (`0.6427`), `request_velocity` (`0.1113`), `ip_4xx_ratio` (`0.1049`), and `url_path_entropy` (`0.0580`).
+5. **Phase 3 Unit & Live Integration Tests (`tests/test_ml_integration.py`, `tests/test_train_model.py`):** Verified model loading, regularization & PR-curve calibration, Tier 1 Request #1 pre-upstream blocking (`upstream_hits == 0`), and Tier 2 stealthy-bot post-response flagging leading to Tier 1 `HTTP 403` on Request #4+ (`28/28` total tests passing).
+
+## 2. Significance & Engineering Purpose
+Static rate limiting alone cannot catch slow-and-low scrapers or vulnerability scanners staying below fixed request quotas. Running XGBoost scoring **asynchronously post-response** (`BackgroundTasks` + `asyncio.to_thread`) adds zero ML latency to legitimate user responses while immediately protecting subsequent requests via an `O(1)` Redis `blocklist:{identifier}` lookup.
+
+## 3. Core Code Concepts Explained Simply
+
+**Key Functions/Methods:**
+- `AbuseDetector.load()` / `predict_bot_probability()` — Loads XGBoost once at startup and scores 14-feature `numpy` arrays without creating Pandas `DataFrame`s on the hot path.
+- `check_tier1_probe_guard()` — Stateless Tier 1 signature check blocking automated bot UAs hitting exploit probe paths (`/.env`, `/wp-login.php`, etc.) before `call_next` with zero ML latency or Redis telemetry reads.
+- `record_and_extract_behavioral_features()` — Runs once per allowed request in Tier 2 via Redis pipelines (`HSET`, `LPUSH`, `LTRIM`, `EXPIRE`) to compute real-time velocity, error ratios, and Shannon URL entropy across distributed gateway workers.
+- `inspect_and_mitigate()` — Executes post-response pure ML scoring and writes `blocklist:{identifier}` with TTL when `requests_per_ip >= ML_MIN_REQUESTS_FOR_BLOCK` and `score >= threshold`, enabling Tier 1 to block subsequent requests immediately.
+
+**Time & Space Complexity:**
+- **Time Complexity:** $O(1)$ Redis lookup + stateless regex check on Tier 1; $O(W + T)$ post-response async scoring on Tier 2 ($W \le 64$ URL window, $T \le 300$ XGBoost trees).
+- **Space Complexity:** Bounded per active IP in Redis (`1` hash + `64`-entry list + `1` blocklist key), all auto-expiring via Redis TTLs.
+
+**Why Not the Naive Way?**
+Running ML feature extraction and model inference synchronously *before* proxying the request blocks the FastAPI response, adds tail latency to legitimate users, and duplicates Redis telemetry reads if ML also runs post-response. Keeping Tier 1 strictly deterministic/stateless and Tier 2 strictly asynchronous/pure-ML gives zero ML latency on user responses, zero duplicate Redis reads, and full protection from both immediate exploit-probe blocking and behavioral bot detection.
+
+## 4. Viva / Interview Quick-Check
+
+**Q:** Why does `AbuseDetector` use `numpy` arrays instead of `pandas.DataFrame` during live gateway requests?  
+**A:** Constructing a single-row Pandas `DataFrame` on every HTTP request adds significant object allocation overhead, whereas a pre-ordered `float32` `numpy` array runs XGBoost inference in sub-millisecond time.
+
+**Q:** Why wait for `ML_MIN_REQUESTS_FOR_BLOCK` before blacklisting an IP?  
+**A:** A legitimate user mistyping a single URL on their first request has `ip_404_ratio = 1.0`; requiring at least 3 requests prevents one-off accidental 404s from triggering false-positive blocks.
+
+**Q:** Why store per-IP behavioral telemetry and the blocklist in Redis instead of Python dictionaries?  
+**A:** Storing state in Redis keeps multiple FastAPI gateway replicas synchronized with a single distributed source of truth and leverages Redis TTLs for automatic memory cleanup.
+
+**Q:** Why keep Tier 1 (inline gate) and Tier 2 (async ML) strictly disjoint?  
+**A:** Keeping Tier 1 purely deterministic (Redis blocklist, Lua rate limit, and stateless exploit-probe signatures) avoids running ML or reading behavioral telemetry twice, guarantees 0 ms ML latency on user responses, and lets Tier 2 run pure ML once post-response to blacklist stealthy bots for Request #4+.
+
+---
+
+# Development Log - Session 2026-12-01 (Phase 4: Full-Stack Security Command Center)
+
+## 1. What Was Built Today (High-Level Summary)
+Built the full-stack Project Prahari React Command Center (`dashboard/`) and wired every screen to live FastAPI + Redis state:
+1. **Stitch Design Audit & Cleanup:** Inspected all 6 Stitch screens (`Project Prahari Security Dashboard`) and removed hallucinated controls/services (`Kafka Lag`, `ClickHouse Sink`, `S3 & SIEM Forwarder`, `Active ONNX Model`, `Burst Allowance`, `SIEM Webhook`) so every UI control maps to a real Prahari backend capability.
+2. **Backend Dashboard APIs (`backend/routes/dashboard_api.py`, `backend/middleware/rate_limiter.py`):** Added `/api/stats` (10s/30s/120s Redis time-series buckets for `5m`/`15m`/`1h`, `200`/`429`/`403` totals, Redis memory, XGBoost feature weights), `/api/blocklist` (`GET`/`POST`/`DELETE` + bulk flush), `/api/ml/telemetry` (evaluation metrics, live p50/p99 inference latency, 5-bucket score histogram), `/api/logs/recent` (gateway event stream + real `data/*.ckpt.json` WAL checkpoint metadata), and `/api/settings` (`GET`/`PATCH` mutating live `app.state.gateway_config` and `ml_detector.threshold` with `localhost:5173` CORS).
+3. **Vite + React + `@componentry` UI (`dashboard/`):** Scaffolded React 19 + TypeScript + Tailwind CSS v4 with `@componentry` registry components (`MagneticDock` bottom navigation, `AsciiFlow` hero canvas in `#0E100F`/`#8FA895`/`#E07A5F`, `KineticTextReveal` headline, and `FlippingWordSwap` live status badge), plus the redesigned `PRAHARI / <Active View>` top header (`5m`/`15m`/`1h`, `Live · 2s` toggle, quick-refresh, `Return Home`).
+4. **Load Benchmark Script (`scripts/load_test.js`):** Added multi-scenario `k6` script covering distributed benign traffic, single-IP concurrency burst (`0` race-condition leakage), and automated `/.env` bot probe testing.
+5. **Mermaid Architecture Diagram (`README.md`, `dashboard/src/components/MermaidDiagram.tsx`, `HomePage.tsx`):** Replaced the static ASCII diagram in `README.md` with a GitHub-native Mermaid `flowchart TD` illustrating Tier 1, Tier 2, and the WAL/Checkpoint offline pipeline, and integrated an interactive SVG + Mermaid source viewer onto the Home Page.
+6. **Gateway Settings Reset (`POST /api/settings/reset`, `SettingsPage.tsx`):** Added `POST /api/settings/reset` (exempted from rate limiting in `backend/middleware/rate_limiter.py`) to restore sliding-window defaults from `settings` and calibrated `threshold` / `min_requests_for_block` from `models/feature_metadata.json`, cleared the in-process local block cache, and wired a **Reset to Recommended** button (`RotateCcw`) in `dashboard/src/pages/SettingsPage.tsx` (`30 passed` pytest + `vite build` verified).
+7. **Matte Dock & Header Chrome (`magnetic-dock.tsx`, `BottomDock.tsx`, `TopBar.tsx`, `HomePage.tsx`):** Added a `"matte"` variant to `MagneticDock` that removes icon tile gradients, white `inset` specular borders, diagonal shine overlays, and glass backdrop blur in favor of flat `#0E100F`/`#141715` surfaces with `#8FA895` active highlights and `#E07A5F` badges (`tsc -b && vite build` verified).
+8. **Production Hardening, Reverse Proxy & Code Splitting (`control_plane.py`, `api.py`, `dashboard_api.py`, `dashboard/`):**
+   - **Persistent Settings & Multi-Worker Pub/Sub (`backend/redis_client/control_plane.py`, `backend/main.py`):** Persisted `gateway:config` overrides in Redis across Uvicorn restarts and added a background Redis Pub/Sub subscriber on `prahari:control_channel` so unblock/flush/settings mutations immediately clear `_local_block_cache` and reload config across all worker processes.
+   - **Optional Admin Auth (`require_admin_auth`, `App.tsx`):** Added timing-safe `X-Admin-Key` / `Bearer` token verification across all `/api/*` dashboard routes when `ADMIN_API_KEY` is configured in `.env`, plus an inline browser `sessionStorage` unlock bar in `App.tsx`.
+   - **Real Reverse Proxy (`/proxy/{path:path}` in `backend/routes/api.py`, `SettingsPage.tsx`):** Added pooled `httpx.AsyncClient` forwarding (stripping hop-by-hop headers, forwarding `X-Forwarded-For`, returning `503`/`502` on missing or unreachable upstreams) protected inline by Tier 1 + Tier 2 ML, with live `upstream_base_url` editing in Settings.
+   - **URL Routing, Lazy Splitting & Traffic Simulator (`App.tsx`, `vite.config.ts`, `LiveTrafficPage.tsx`):** Replaced hash routing with History API URL paths (`/`, `/traffic`, `/blocklist`, `/ml`, `/logs`, `/settings`), wrapped all 6 pages in `React.lazy()` + `Suspense` with Rolldown vendor chunking (main entry JS cut from `567.80 kB` to `260.92 kB`), and added an isolated **Live Gateway Test Harness** on `LiveTrafficPage.tsx` (`32/32` pytest passing + `vite build` verified).
+9. **Full Markdown Documentation Sync (`README.md`, `Architecture.md`, `Design.md`, `PRD.md`, `Phases.md`, `RUNBOOK.md`, `Rules.md`, `dashboard/README.md`):** Updated all documentation files to reflect the Disjoint 2-Tier architecture, updated Mermaid diagram, matte `#0E100F`/`#141715` design tokens, `/proxy/{path:path}` reverse proxy, `ADMIN_API_KEY` protection, Redis control-plane persistence/Pub/Sub, and full-stack quick-start commands.
+
+## 2. Significance & Engineering Purpose
+Separating real-time telemetry (`metrics:ts:*`, `metrics:gateway:events`, `blocklist:*`) into Redis lists/hashes with bounded sizes (`LTRIM 0 499`) and TTLs lets the dashboard poll every `2s` without slowing down proxied API traffic or growing Redis memory unboundedly. Dynamic `app.state.gateway_config` lets operators tune rate-limit windows and XGBoost confidence thresholds live without restarting Uvicorn.
+
+## 3. Core Code Concepts Explained Simply
+
+**Key Modules:**
+- `backend/routes/dashboard_api.py` — Aggregates live Redis metrics, offline XGBoost evaluation JSON, and WAL/checkpoint state from `data/*.ckpt.json`.
+- `dashboard/src/components/TopBar.tsx` & `BottomDock.tsx` — Minimal breadcrumb header tied to `/health` + centered `@componentry/magnetic-dock` navigation with live blocklist count badge.
+- `dashboard/src/pages/*` — 6 audited views (`HomePage`, `LiveTrafficPage`, `BlocklistPage`, `MlTelemetryPage`, `LogPipelinePage`, `SettingsPage`).
+
+**Time & Space Complexity:**
+- **Gateway Event Logging:** $O(1)$ per request via `LPUSH` + `LTRIM 0 499` + `HINCRBY` on 10-second buckets.
+- **Dashboard Polling:** $O(K)$ bounded scan (`<= 100` blocklist entries) and fixed-size (`<= 30`) time-series bucket lookups.
+
+**Why Not the Naive Way?**
+Using a generic dashboard template with mocked client-side JSON or unimplemented "Export / Webhook" buttons creates dead controls and hides real system state. Auditing every Stitch screen against actual backend routes guarantees every button (`Block IP`, `Unblock`, `Flush Redis Blocklist`, `Save Configuration`, `Live · 2s`) executes a real Redis or runtime state mutation.
+
+## 4. Viva / Interview Quick-Check
+
+**Q:** How does changing settings in the Gateway Settings page take effect without restarting FastAPI?  
+**A:** `PATCH /api/settings` mutates `app.state.gateway_config` and `app.state.ml_detector.threshold` in place, which `RateLimitMiddleware.dispatch()` reads dynamically on each incoming request.
+
+**Q:** Why does `RateLimitMiddleware` exempt `/api/stats`, `/api/blocklist`, `/api/ml/telemetry`, `/api/logs/recent`, and `/api/settings`?  
+**A:** The admin UI polls these endpoints every 2 seconds; exempting them ensures dashboard monitoring never consumes user rate-limit quota or triggers self-blocking.
+
+**Q:** How is Redis memory bounded when recording live request logs for the UI?  
+**A:** `record_gateway_event()` uses `LPUSH` + `LTRIM 0 499` (a fixed 500-event ring buffer) and sets TTLs on both `metrics:ts:*` buckets (`3600s`) and `metrics:ml:latencies` (`3600s`).

@@ -5,10 +5,23 @@ import logging
 from typing import Callable, Optional, Set, Dict
 from fastapi import Request, Response, HTTPException, status
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTasks
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from backend.config import settings
-from backend.redis_client.client import check_rate_limit
+from backend.ml_integration import (
+    RequestTelemetry,
+    check_tier1_probe_guard,
+    inspect_and_mitigate,
+    is_identifier_blocked,
+    record_gateway_event,
+)
+from backend.ml_integration.redis_telemetry import (
+    METRIC_ALLOWED_KEY,
+    METRIC_RATE_LIMITED_KEY,
+    record_gateway_metric,
+)
+from backend.redis_client.client import check_rate_limit, get_redis
 
 logger = logging.getLogger("prahari.ratelimit")
 
@@ -45,18 +58,32 @@ def _record_short_circuit(identifier: str, retry_after: int, current_time: float
 
 
 def clear_local_block_cache() -> None:
-    """Clear all local short-circuit entries (primarily for testing)."""
+    """Clear all local short-circuit entries (primarily for testing and blocklist flushes)."""
     _local_block_cache.clear()
 
 
-# Paths that bypass rate limiting (health checks, schema, docs)
+def remove_local_block_entry(identifier: str) -> None:
+    """Remove a single identifier from the local short-circuit cache."""
+    _local_block_cache.pop(identifier, None)
+
+
+# Paths that bypass rate limiting (health checks, schema, docs, admin dashboard telemetry)
 EXEMPT_PATHS: Set[str] = {
     "/health",
     "/docs",
     "/redoc",
     "/openapi.json",
     "/favicon.ico",
+    "/api/v1/security/status",
+    "/api/stats",
+    "/api/blocklist",
+    "/api/ml/telemetry",
+    "/api/logs/recent",
+    "/api/settings",
+    "/api/settings/reset",
 }
+
+EXEMPT_PREFIXES = ("/api/blocklist/", "/api/settings/")
 
 
 def get_client_identifier(request: Request) -> str:
@@ -95,22 +122,97 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         exempt_paths: Optional[Set[str]] = None,
     ):
         super().__init__(app)
+        self._has_explicit_override = max_requests is not None or window_seconds is not None
         self.max_requests = max_requests or settings.RATE_LIMIT_MAX_REQUESTS
         self.window_seconds = window_seconds or settings.RATE_LIMIT_WINDOW_SECONDS
         self.window_ms = self.window_seconds * 1000
         self.exempt_paths = exempt_paths if exempt_paths is not None else EXEMPT_PATHS
 
+    def _is_exempt(self, path: str) -> bool:
+        if path in self.exempt_paths:
+            return True
+        if self.exempt_paths is EXEMPT_PATHS and path.startswith(EXEMPT_PREFIXES):
+            return True
+        return False
+
+    def _effective_limits(self, request: Request) -> tuple[int, int]:
+        if self._has_explicit_override:
+            return self.max_requests, self.window_ms
+        cfg = getattr(request.app.state, "gateway_config", None)
+        if cfg:
+            max_req = int(cfg.get("rate_limit_max_requests", self.max_requests))
+            win_sec = int(cfg.get("rate_limit_window_seconds", self.window_seconds))
+            return max_req, win_sec * 1000
+        return self.max_requests, self.window_ms
+
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        # Skip rate limiting for exempt system endpoints
-        if request.url.path in self.exempt_paths:
+        # Skip rate limiting for exempt system/dashboard endpoints
+        if self._is_exempt(request.url.path):
             return await call_next(request)
+
+        max_requests, window_ms = self._effective_limits(request)
+        gw_cfg = getattr(request.app.state, "gateway_config", {}) or {}
+        ml_enabled = bool(gw_cfg.get("ml_enabled", settings.ML_ENABLED))
+        ml_block_ttl = int(gw_cfg.get("ml_block_ttl_seconds", settings.ML_BLOCK_TTL_SECONDS))
+        ml_min_reqs = int(gw_cfg.get("ml_min_requests_for_block", settings.ML_MIN_REQUESTS_FOR_BLOCK))
 
         identifier = get_client_identifier(request)
         now_sec = time.time()
+        req_start = time.perf_counter()
 
-        # In-memory short-circuit: immediately drop requests from blocked clients without Redis load
+        # Phase 3 Early Gate: Check Redis dynamic ML blocklist
+        try:
+            redis_conn = get_redis()
+            block_ttl = await is_identifier_blocked(redis_conn, identifier)
+        except Exception:
+            redis_conn = None
+            block_ttl = None
+
+        if block_ttl is not None:
+            logger.warning(f"Blocked abusive client {identifier} (HTTP 403, ttl={block_ttl}s)")
+            if redis_conn is not None:
+                await record_gateway_event(
+                    redis_conn,
+                    {
+                        "timestamp": now_sec,
+                        "identifier": identifier,
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status": 403,
+                        "latency_ms": round((time.perf_counter() - req_start) * 1000, 3),
+                        "ml_score": 1.0,
+                        "top_signal": "redis_blocklist",
+                        "verdict": "blocked",
+                    },
+                )
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "error": "Access forbidden: automated abuse detected",
+                    "retry_after": block_ttl,
+                },
+                headers={"Retry-After": str(block_ttl)},
+            )
+
+        # In-memory short-circuit: immediately drop requests from rate-limited clients without Redis load
         cached_retry = _get_short_circuit_retry(identifier, now_sec)
         if cached_retry is not None:
+            if redis_conn is not None:
+                await record_gateway_metric(redis_conn, METRIC_RATE_LIMITED_KEY)
+                await record_gateway_event(
+                    redis_conn,
+                    {
+                        "timestamp": now_sec,
+                        "identifier": identifier,
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status": 429,
+                        "latency_ms": round((time.perf_counter() - req_start) * 1000, 3),
+                        "ml_score": None,
+                        "top_signal": "short_circuit_429",
+                        "verdict": "rate_limited",
+                    },
+                )
             return JSONResponse(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 content={
@@ -119,7 +221,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 },
                 headers={
                     "Retry-After": str(cached_retry),
-                    "X-RateLimit-Limit": str(self.max_requests),
+                    "X-RateLimit-Limit": str(max_requests),
                     "X-RateLimit-Remaining": "0",
                     "X-RateLimit-Reset": str(cached_retry),
                 },
@@ -132,8 +234,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             allowed, remaining, retry_after = await check_rate_limit(
                 identifier=identifier,
                 now_ms=now_ms,
-                window_ms=self.window_ms,
-                limit=self.max_requests,
+                window_ms=window_ms,
+                limit=max_requests,
                 member_id=member_id,
             )
         except Exception as exc:
@@ -145,6 +247,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         if not allowed:
             _record_short_circuit(identifier, retry_after, now_sec)
+            if redis_conn is not None:
+                await record_gateway_metric(redis_conn, METRIC_RATE_LIMITED_KEY)
+                await record_gateway_event(
+                    redis_conn,
+                    {
+                        "timestamp": now_sec,
+                        "identifier": identifier,
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status": 429,
+                        "latency_ms": round((time.perf_counter() - req_start) * 1000, 3),
+                        "ml_score": None,
+                        "top_signal": "sliding_window_quota",
+                        "verdict": "rate_limited",
+                    },
+                )
             logger.warning(
                 f"Rate limit exceeded for {identifier} on {request.method} {request.url.path}. "
                 f"Retry after: {retry_after}s"
@@ -157,16 +275,102 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 },
                 headers={
                     "Retry-After": str(retry_after),
-                    "X-RateLimit-Limit": str(self.max_requests),
+                    "X-RateLimit-Limit": str(max_requests),
                     "X-RateLimit-Remaining": "0",
                     "X-RateLimit-Reset": str(retry_after),
                 },
             )
 
+        # Tier 1 Probe Guard (stateless signature check): block automated bot exploit probes
+        # on Request #1 before upstream call_next (zero ML inference, zero telemetry read)
+        try:
+            probe_ttl = await check_tier1_probe_guard(
+                identifier=identifier,
+                url_path=request.url.path,
+                user_agent=request.headers.get("user-agent", ""),
+                redis_conn=redis_conn,
+                block_ttl_seconds=ml_block_ttl,
+            )
+        except Exception as exc:
+            logger.debug(f"Tier 1 probe guard skipped: {exc}")
+            probe_ttl = None
+
+        if probe_ttl is not None:
+            if redis_conn is not None:
+                await record_gateway_event(
+                    redis_conn,
+                    {
+                        "timestamp": now_sec,
+                        "identifier": identifier,
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status": 403,
+                        "latency_ms": round((time.perf_counter() - req_start) * 1000, 3),
+                        "ml_score": 1.0,
+                        "top_signal": "tier1_bot_probe_signature",
+                        "verdict": "blocked",
+                    },
+                )
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "error": "Access forbidden: automated abuse detected",
+                    "retry_after": probe_ttl,
+                },
+                headers={"Retry-After": str(probe_ttl)},
+            )
+
         # Quota available: continue pipeline
         response = await call_next(request)
-        response.headers["X-RateLimit-Limit"] = str(self.max_requests)
+        response.headers["X-RateLimit-Limit"] = str(max_requests)
         response.headers["X-RateLimit-Remaining"] = str(remaining)
+
+        # Tier 2 Post-Response Async ML Engine: runs once per request with full 14 features
+        ml_detector = getattr(request.app.state, "ml_detector", None) if ml_enabled else None
+        bg = BackgroundTasks()
+        if response.background is not None:
+            bg.tasks.append(response.background)
+        if redis_conn is not None:
+            bg.add_task(record_gateway_metric, redis_conn, METRIC_ALLOWED_KEY)
+        if ml_detector is not None:
+            content_len = response.headers.get("content-length")
+            resp_size = int(content_len) if content_len and content_len.isdigit() else 0
+            telemetry = RequestTelemetry.from_http(
+                identifier=identifier,
+                method=request.method,
+                url_path=request.url.path,
+                query=request.url.query,
+                user_agent=request.headers.get("user-agent", ""),
+                status_code=response.status_code,
+                response_size=resp_size,
+                timestamp_sec=now_sec,
+            )
+            bg.add_task(
+                inspect_and_mitigate,
+                ml_detector,
+                telemetry,
+                block_ttl_seconds=ml_block_ttl,
+                min_requests_for_block=ml_min_reqs,
+            )
+        elif redis_conn is not None:
+            bg.add_task(
+                record_gateway_event,
+                redis_conn,
+                {
+                    "timestamp": now_sec,
+                    "identifier": identifier,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": response.status_code,
+                    "latency_ms": round((time.perf_counter() - req_start) * 1000, 3),
+                    "ml_score": None,
+                    "top_signal": "ml_disabled",
+                    "verdict": "allowed",
+                },
+            )
+        if bg.tasks:
+            response.background = bg
+
         return response
 
 

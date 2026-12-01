@@ -10,8 +10,13 @@ env/
 data_pipeline/data/
 data/raw/
 data/processed/
+data/*.ckpt.json
+data/*.wal.jsonl
 *.csv
 *.json
+!dashboard/*.json
+!dashboard/.oxlintrc.json
+!models/*.json
 *.pkl
 *.joblib
 

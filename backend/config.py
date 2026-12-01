@@ -30,6 +30,22 @@ class Settings:
 
     # Paths
     LUA_SCRIPT_PATH: Path = BASE_DIR / "scripts" / "rate_limit.lua"
+    MODEL_PATH: Path = Path(os.getenv("MODEL_PATH", str(BASE_DIR / "models" / "xgboost_abuse_model.json")))
+    FEATURE_METADATA_PATH: Path = Path(
+        os.getenv("FEATURE_METADATA_PATH", str(BASE_DIR / "models" / "feature_metadata.json"))
+    )
+
+    # Phase 3 ML Abuse Detection & Dynamic Mitigation
+    ML_ENABLED: bool = os.getenv("ML_ENABLED", "true").lower() in ("true", "1", "yes")
+    ML_BLOCK_THRESHOLD: str = os.getenv("ML_BLOCK_THRESHOLD", "")
+    ML_BLOCK_TTL_SECONDS: int = int(os.getenv("ML_BLOCK_TTL_SECONDS", "300"))
+    ML_BEHAVIOR_WINDOW_SECONDS: int = int(os.getenv("ML_BEHAVIOR_WINDOW_SECONDS", "300"))
+    ML_MIN_REQUESTS_FOR_BLOCK: int = int(os.getenv("ML_MIN_REQUESTS_FOR_BLOCK", "3"))
+
+    # Security & Upstream Reverse Proxy (Phase 4/5)
+    ADMIN_API_KEY: str = os.getenv("ADMIN_API_KEY", "").strip()
+    UPSTREAM_BASE_URL: str = os.getenv("UPSTREAM_BASE_URL", "").strip().rstrip("/")
+    PROXY_TIMEOUT_SECONDS: float = float(os.getenv("PROXY_TIMEOUT_SECONDS", "15.0"))
 
 
 settings = Settings()

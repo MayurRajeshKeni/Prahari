@@ -1,0 +1,63 @@
+{
+  "roc_auc": 0.9999988201007635,
+  "threshold": 0.7558,
+  "classification_report": {
+    "Benign": {
+      "precision": 1.0,
+      "recall": 0.9998287671232877,
+      "f1-score": 0.9999143762308417,
+      "support": 5840.0
+    },
+    "Bot/Abuse": {
+      "precision": 0.9991394148020654,
+      "recall": 1.0,
+      "f1-score": 0.9995695221696083,
+      "support": 1161.0
+    },
+    "accuracy": 0.999857163262391,
+    "macro avg": {
+      "precision": 0.9995697074010327,
+      "recall": 0.9999143835616439,
+      "f1-score": 0.999741949200225,
+      "support": 7001.0
+    },
+    "weighted avg": {
+      "precision": 0.9998572861855732,
+      "recall": 0.999857163262391,
+      "f1-score": 0.9998571878913056,
+      "support": 7001.0
+    }
+  },
+  "confusion_matrix": [
+    [
+      5839,
+      1
+    ],
+    [
+      0,
+      1161
+    ]
+  ],
+  "feature_importances": {
+    "is_static": 0.6426701545715332,
+    "request_velocity": 0.11131858825683594,
+    "ip_4xx_ratio": 0.10488028824329376,
+    "url_path_entropy": 0.05797048285603523,
+    "ip_404_ratio": 0.036120738834142685,
+    "has_query": 0.017744725570082664,
+    "requests_per_ip": 0.016720037907361984,
+    "is_bot_ua": 0.006325650494545698,
+    "ua_length": 0.002686233026906848,
+    "size": 0.001657587243244052,
+    "status": 0.0015205565141513944,
+    "url_depth": 0.0003850247012451291,
+    "is_mobile_ua": 0.0,
+    "hour": 0.0
+  },
+  "inline_threshold": 0.9058,
+  "cross_validation": {
+    "cv_folds": 5,
+    "cv_roc_auc_mean": 0.9999959349537673,
+    "cv_roc_auc_std": 5.1246769115570335e-06
+  }
+}

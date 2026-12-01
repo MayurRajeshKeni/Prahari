@@ -1,170 +1,144 @@
-# Runbook: Project Prahari — Log Parser
+# Runbook: Project Prahari — Operations, Pipeline & Gateway
 
-> Quick-start guide for running the multi-format log parser (`data_pipeline/log_parser.py`)
+> Step-by-step commands for running Redis, the FastAPI Gateway / Reverse Proxy, the React Security Command Center, the offline ML pipeline, and tests.
 
 ---
 
 ## Prerequisites
 
-- **Python 3.11+** (tested on 3.14)
-- **Virtual environment** (already created at `.venv/`)
+- **Python 3.11+** (tested on 3.14; `.venv/` at repository root)
+- **Redis 7.x** (WSL2 Ubuntu `redis-server` or Docker `redis:7-alpine`)
+- **Node.js 18+** (for `dashboard/`)
+- **k6** (optional, for running `scripts/load_test.js`)
 
 ---
 
-## Setup
+## Environment Setup
 
 ```bash
-# Clone repo
-git clone https://github.com/MayurRajeshKeni/Prahari
+git clone https://github.com/MayurRajeshKeni/Prahari.git
 cd Prahari
 
-# Activate virtual environment
-# Windows (PowerShell):
+python -m venv .venv
+# Windows PowerShell:
 .venv\Scripts\Activate.ps1
-# Windows (cmd):
-.venv\Scripts\activate.bat
 # Linux/macOS:
 source .venv/bin/activate
 
-# Verify dependencies installed
-python -c "import pandas, xgboost, sklearn, fastapi, redis; print('OK')"
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+### Key `.env` Variables
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `REDIS_URL` | `redis://localhost:6379/0` | Async Redis pool target |
+| `RATE_LIMIT_MAX_REQUESTS` | `100` | Default sliding-window request cap |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Default sliding-window duration |
+| `ML_ENABLED` | `true` | Enable/disable Tier 2 XGBoost scoring |
+| `ML_BLOCK_TTL_SECONDS` | `300` | Auto-blacklist 403 TTL in seconds |
+| `ML_MIN_REQUESTS_FOR_BLOCK` | `3` | Minimum requests before auto-blacklisting |
+| `ADMIN_API_KEY` | *(empty)* | Optional secret token required as `X-Admin-Key` for `/api/*` admin routes |
+| `UPSTREAM_BASE_URL` | *(empty)* | Target origin for `/proxy/{path:path}` forwarding (e.g. `http://127.0.0.1:9000`) |
+
+---
+
+## Running the Full Stack
+
+### 1. Start Redis
+```bash
+# WSL2 Ubuntu / Linux:
+sudo service redis-server start
+redis-cli ping   # Expect: PONG
+
+# Or Docker:
+docker run -d --name prahari-redis -p 6379:6379 redis:7-alpine
+```
+
+### 2. Start the FastAPI Gateway
+```bash
+# Windows PowerShell:
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+
+# Multi-worker mode (cache & settings stay synced via Redis Pub/Sub):
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 4
+```
+
+### 3. Start the React Command Center
+```bash
+cd dashboard
+npm install
+npm run dev
+# Open http://localhost:5173
+```
+
+### 4. Verify Live Health & Reverse Proxy
+```bash
+curl http://127.0.0.1:8000/health
+curl -i -H "X-API-Key: test-client" http://127.0.0.1:8000/api/v1/ping
+
+# Protected reverse proxy (after setting UPSTREAM_BASE_URL in .env or Gateway Settings):
+curl -i http://127.0.0.1:8000/proxy/your-upstream-endpoint
 ```
 
 ---
 
-## Log Parser Usage
+## Testing & Verification
 
 ```bash
-python data_pipeline/log_parser.py <input_log_file> <output_csv_file> --type <apache_access|apache_error|linux> [--chunk-size N]
+# Full backend unit + live Redis integration test suite (32 tests):
+.\.venv\Scripts\python.exe -m pytest -v
+
+# Frontend TypeScript check, Vite production bundle & linter:
+npm --prefix dashboard run build
+npm --prefix dashboard run lint
+
+# High-concurrency & bot probe benchmark (requires k6 binary):
+k6 run scripts/load_test.js
 ```
 
-### Arguments
+---
+
+## Offline Data Pipeline & ML Training
+
+### Synthetic Data Generation
+```bash
+python data_pipeline/generate_sample_logs.py
+```
+
+### Multi-Format Log Parser (`data_pipeline/log_parser.py`)
+```bash
+python data_pipeline/log_parser.py <input_log_file> <output_csv_file> --type <apache_access|apache_error|linux> [--chunk-size 10000] [--resume]
+```
 
 | Argument | Required | Description |
-|----------|----------|-------------|
+| :--- | :--- | :--- |
 | `input` | Yes | Path to raw log file |
-| `output` | Yes | Path for output CSV (features) |
+| `output` | Yes | Path for output CSV (extracted features) |
 | `--type` | Yes | Log format: `apache_access`, `apache_error`, `linux` |
-| `--chunk-size` | No | Rows per chunk (default: 10000) |
+| `--chunk-size` | No | Rows per streaming batch (default: `10000`) |
+| `--resume` | No | Recover from WAL/checkpoint (`data/*.ckpt.json`) and tail newly appended lines |
+| `--checkpoint-interval` | No | Chunks between atomic checkpoint flushes (default: `1`) |
 
----
-
-## Supported Log Formats
-
-### 1. Apache Access Log (`--type apache_access`)
-**Format:** Combined Log Format (Apache/Nginx default)
-```
-127.0.0.1 - - [21/Aug/2026:10:30:45 +0000] "GET /api/users HTTP/1.1" 200 1234 "-" "Mozilla/5.0..."
-```
-**Extracted fields:** `ip`, `timestamp`, `method`, `url`, `status`, `size`, `referer`, `user_agent`
-**Features:** request velocity, URL depth/query/static, bot/mobile UA flags, time features
-
-### 2. Apache Error Log (`--type apache_error`)
-**Format:** Apache error log
-```
-[Thu Jun 09 06:07:04 2005] [notice] LDAP: Built with OpenLDAP LDAP SDK
-[Thu Jun 09 06:07:05 2005] [error] env.createBean2(): Factory error creating channel.jni:jni
-```
-**Extracted fields:** `timestamp`, `level`, `message`
-**Features:** `is_error`, `is_warn`, `is_notice`, `msg_length`, `has_exception`
-
-### 3. Linux Syslog (`--type linux`)
-**Format:** Standard syslog (RFC 3164)
-```
-Jun  9 06:06:20 combo kernel: BIOS-provided physical RAM map:
-Jun  9 06:06:20 combo syslog: syslogd startup succeeded
-```
-**Extracted fields:** `timestamp`, `host`, `service`, `message`
-**Features:** `is_kernel`, `msg_length`, `has_hardware`
-
----
-
-## Examples
-
+### Model Training & Calibration (`data_pipeline/train_model.py`)
 ```bash
-# Apache access log
-python data_pipeline/log_parser.py data/raw/access.log data/processed/access_features.csv --type apache_access
-
-# Apache error log
-python data_pipeline/log_parser.py data/raw/error.log data/processed/error_features.csv --type apache_error
-
-# Linux syslog
-python data_pipeline/log_parser.py data/raw/syslog.log data/processed/linux_features.csv --type linux
-
-# Custom chunk size (e.g., 5000 rows)
-python data_pipeline/log_parser.py data/raw/access.log data/processed/access_features.csv --type apache_access --chunk-size 5000
+python data_pipeline/train_model.py data/processed_access.csv --labels data/raw/Apache/access_labels.csv --output-dir models
 ```
 
----
-
-## Output
-
-- CSV file with extracted features per log line
-- Columns vary by `--type` (see feature lists above)
-- Ready for ML training (`train_model.py` — Phase 1, next step)
+**Exported Artifacts in `models/`:**
+* `models/xgboost_abuse_model.json` — Native XGBoost tree model for fast startup loading.
+* `models/xgboost_abuse_model.pkl` — Joblib / Scikit-learn serialized model.
+* `models/feature_metadata.json` — Feature names, column order, and PR-calibrated `threshold`.
+* `models/evaluation_metrics.json` — Precision, recall, F1, ROC-AUC, confusion matrix, and feature gain weights.
 
 ---
 
 ## Troubleshooting
 
 | Issue | Fix |
-|-------|-----|
-| `ModuleNotFoundError: pandas` | Run `pip install -r requirements.txt` inside `.venv` |
-| `FileNotFoundError` | Check input path; use absolute paths if needed |
-| Zero rows parsed | Verify log format matches `--type`; check sample lines |
-| MemoryError | Reduce `--chunk-size` (e.g., 5000) |
-
----
-
----
-
-## Model Training & Artifact Export
-
-Once `data/processed_access.csv` (or any processed feature CSV) has been generated:
-
-```bash
-python data_pipeline/train_model.py data/processed_access.csv --output-dir models
-```
-
-### Artifacts Exported
-* `models/xgboost_abuse_model.json` — Native XGBoost tree serialization for fast runtime loading.
-* `models/xgboost_abuse_model.pkl` — Scikit-learn / joblib model object.
-* `models/feature_metadata.json` — Feature names and runtime column order for Phase 3 Gateway inference.
-* `models/evaluation_metrics.json` — Precision, recall, F1, ROC-AUC, and feature importances.
-
----
-
-## Synthetic Data Generation (Testing)
-
-To generate synthetic Apache access logs with realistic human traffic vs. rapid bot/scraper bursts:
-
-```bash
-python data_pipeline/generate_sample_logs.py
-```
-
----
-
-## Project Structure
-
-```
-Prahari/
-├── .venv/                 # Virtual environment (gitignored)
-├── data/
-│   ├── raw/               # Input raw logs (Apache, Linux)
-│   └── processed_access.csv # Processed feature dataset
-├── data_pipeline/
-│   ├── log_parser.py      # Multi-format streaming log parser
-│   ├── generate_sample_logs.py # Synthetic traffic generator
-│   └── train_model.py     # XGBoost classifier training & export
-├── models/
-│   ├── xgboost_abuse_model.json
-│   ├── xgboost_abuse_model.pkl
-│   ├── feature_metadata.json
-│   └── evaluation_metrics.json
-├── requirements.txt
-├── .gitignore
-├── Memory.md
-├── Phases.md
-├── PRD.md
-└── RUNBOOK.md             # This file
-```
+| :--- | :--- |
+| `POST /api/settings/reset` returns `403` / `404` | Restart the running `uvicorn` process with `--reload` so newly exempted admin routes are loaded |
+| `401 Unauthorized` in Command Center | `ADMIN_API_KEY` is set in `.env`; enter the key in the top unlock bar or pass `X-Admin-Key` header |
+| `Redis status: disconnected` in `/health` | Ensure `redis-server` is running on `localhost:6379` (`redis-cli ping`) |
+| `503 No upstream_base_url configured` on `/proxy/*` | Set `UPSTREAM_BASE_URL` in `.env` or on the `/settings` page |
+| Localhost blocked during bot testing | Unblock `ip:127.0.0.1` on `/blocklist` or use the Traffic page's isolated **Live Gateway Test Harness** |

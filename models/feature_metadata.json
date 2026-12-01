@@ -1,0 +1,27 @@
+{
+  "model_type": "XGBClassifier",
+  "feature_columns": [
+    "status",
+    "size",
+    "hour",
+    "url_depth",
+    "has_query",
+    "is_static",
+    "ua_length",
+    "is_bot_ua",
+    "is_mobile_ua",
+    "request_velocity",
+    "requests_per_ip",
+    "ip_4xx_ratio",
+    "ip_404_ratio",
+    "url_path_entropy"
+  ],
+  "num_features": 14,
+  "target_classes": {
+    "0": "Benign",
+    "1": "Bot/Abuse"
+  },
+  "threshold": 0.7558,
+  "inline_threshold": 0.9058,
+  "min_requests_for_block": 3
+}
