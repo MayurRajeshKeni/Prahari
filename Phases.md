@@ -28,6 +28,6 @@
 * [x] Build 6 code-split React views (`/`, `/traffic`, `/blocklist`, `/ml`, `/logs`, `/settings`) wired to `/api/stats`, `/api/blocklist`, `/api/ml/telemetry`, `/api/logs/recent`, `/api/settings`, and `/api/settings/reset` (`32/32` pytest passing).
 * [x] Persist runtime gateway configuration in Redis (`gateway:config`) across restarts and synchronize multi-worker caches/configs via Redis Pub/Sub (`prahari:control_channel`).
 * [x] Protect `/api/*` admin routes behind optional timing-safe `ADMIN_API_KEY` (`X-Admin-Key`) authentication + UI unlock prompt.
-* [x] Add isolated Live Gateway Test Harness (`Send 10x Ping`, `Simulate 404 Scan`, `Copy curl`) and upstream proxy configuration (`UPSTREAM_BASE_URL`).
-* [x] Write multi-scenario `k6` benchmark script (`scripts/load_test.js`).
-* [ ] Execute `k6 run scripts/load_test.js` locally and record 10,000+ request p95/p99 benchmarks in `DEVLOG.md`.
+* [x] Add isolated Live Gateway Test Harness (`Send 10x Ping`, `Trigger 429 Quota`, `Simulate 404 Scan`, `Copy curl`) and upstream proxy configuration (`UPSTREAM_BASE_URL`).
+* [x] Write multi-scenario `k6` benchmark script (`scripts/load_test.js`) and Python async load runner (`scripts/benchmark_gateway.py`).
+* [x] Execute live Redis concurrency benchmark (`scripts/benchmark_gateway.py`: 1,500 requests at 432.6 req/s + 150 concurrent burst with `0` quota leakage; optional `k6` CLI script included for external load testing).

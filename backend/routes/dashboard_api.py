@@ -3,7 +3,7 @@ import json
 import logging
 import math
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -213,10 +213,11 @@ async def get_dashboard_stats(
 
     series = []
     window_total = 0
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
     for b_ts in sorted(bucket_map.keys()):
         counts = bucket_map[b_ts]
         window_total += counts["allowed"] + counts["rate_limited"] + counts["ml_blocked"]
-        label = datetime.fromtimestamp(b_ts, tz=timezone.utc).strftime("%H:%M:%S")
+        label = datetime.fromtimestamp(b_ts, tz=ist_tz).strftime("%H:%M:%S")
         series.append({"ts": b_ts, "label": label, **counts})
 
     recent_events = await _read_recent_events(redis_conn, limit=30)

@@ -1,9 +1,11 @@
 import { useState } from "react";
-import { Check, Copy, Play, ShieldAlert } from "lucide-react";
+import { Check, Copy, Gauge, Play, ShieldAlert } from "lucide-react";
 import {
+  formatTimeIst,
   formatTtl,
   type BlocklistEntry,
   type StatsResponse,
+  type StatsSeriesPoint,
   type ViewId,
 } from "@/lib/api";
 
@@ -19,7 +21,7 @@ interface LiveTrafficPageProps {
   stats: StatsResponse | null;
   blocklist: BlocklistEntry[];
   onUnblock: (identifier: string) => Promise<void>;
-  onSimulate: (mode: "normal" | "bot_burst") => Promise<SimulateResult>;
+  onSimulate: (mode: "normal" | "rate_limit" | "bot_burst") => Promise<SimulateResult>;
   onNavigate: (view: ViewId) => void;
   error: string | null;
 }
@@ -34,9 +36,10 @@ export function LiveTrafficPage({
 }: LiveTrafficPageProps) {
   const [filter, setFilter] = useState<"all" | "429" | "403">("all");
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [simRunning, setSimRunning] = useState<"normal" | "bot_burst" | null>(null);
+  const [simRunning, setSimRunning] = useState<"normal" | "rate_limit" | "bot_burst" | null>(null);
   const [simMessage, setSimMessage] = useState<string | null>(null);
   const [copiedCurl, setCopiedCurl] = useState(false);
+  const [hoveredBucket, setHoveredBucket] = useState<StatsSeriesPoint | null>(null);
 
   const totals = stats?.totals ?? {
     total: 0,
@@ -69,7 +72,7 @@ export function LiveTrafficPage({
     }
   };
 
-  const handleSimulate = async (mode: "normal" | "bot_burst") => {
+  const handleSimulate = async (mode: "normal" | "rate_limit" | "bot_burst") => {
     setSimRunning(mode);
     setSimMessage(null);
     try {
@@ -129,6 +132,15 @@ export function LiveTrafficPage({
           >
             <Play className="h-3 w-3" />
             <span>{simRunning === "normal" ? "Sending..." : "Send 10x Ping"}</span>
+          </button>
+          <button
+            type="button"
+            disabled={simRunning !== null}
+            onClick={() => void handleSimulate("rate_limit")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#D9A760]/40 bg-[#D9A760]/10 px-3 py-1.5 font-mono text-xs text-[#D9A760] transition-colors hover:bg-[#D9A760]/20 disabled:opacity-50"
+          >
+            <Gauge className="h-3 w-3" />
+            <span>{simRunning === "rate_limit" ? "Bursting..." : "Trigger 429 Quota"}</span>
           </button>
           <button
             type="button"
@@ -209,8 +221,22 @@ export function LiveTrafficPage({
               <h2 className="font-headline text-base font-semibold text-[#F2F1EC]">
                 Traffic Velocity: Allowed vs. Throttled vs. Blocked
               </h2>
-              <p className="text-xs text-[#9E9E97]">
-                Window: <span className="font-mono text-[#F2F1EC]">{stats?.range ?? "15m"}</span> · Live Redis time-series buckets
+              <p className="font-mono text-xs text-[#9E9E97]">
+                {hoveredBucket ? (
+                  <>
+                    <span className="text-[#F2F1EC]">{formatTimeIst(hoveredBucket.ts)} IST</span>
+                    {" · "}
+                    <span className="text-[#8FA895]">200: {hoveredBucket.allowed}</span>
+                    {" · "}
+                    <span className="text-[#D9A760]">429: {hoveredBucket.rate_limited}</span>
+                    {" · "}
+                    <span className="text-[#E07A5F]">403: {hoveredBucket.ml_blocked}</span>
+                  </>
+                ) : (
+                  <>
+                    Window: <span className="text-[#F2F1EC]">{stats?.range ?? "15m"}</span> · Hover bar to inspect bucket
+                  </>
+                )}
               </p>
             </div>
             <div className="flex items-center gap-4 font-mono text-xs">
@@ -232,21 +258,29 @@ export function LiveTrafficPage({
             </div>
           ) : (
             <div className="space-y-2">
-              <div className="flex h-52 items-end gap-1.5 rounded border border-[#232624] bg-[#0E100F] p-3">
+              <div
+                onMouseLeave={() => setHoveredBucket(null)}
+                className="flex h-52 items-end gap-1.5 rounded border border-[#232624] bg-[#0E100F] p-3"
+              >
                 {series.map((pt) => {
                   const total = pt.allowed + pt.rate_limited + pt.ml_blocked;
                   const hPct = Math.max(total > 0 ? 6 : 2, (total / maxVal) * 100);
                   const allowPct = total > 0 ? (pt.allowed / total) * 100 : 100;
                   const ratePct = total > 0 ? (pt.rate_limited / total) * 100 : 0;
                   const blockPct = total > 0 ? (pt.ml_blocked / total) * 100 : 0;
+                  const isHovered = hoveredBucket?.ts === pt.ts;
                   return (
                     <div
                       key={pt.ts}
-                      title={`${pt.label} UTC — 200: ${pt.allowed}, 429: ${pt.rate_limited}, 403: ${pt.ml_blocked}`}
-                      className="flex h-full flex-1 flex-col justify-end"
+                      onMouseEnter={() => setHoveredBucket(pt)}
+                      className={`flex h-full flex-1 cursor-crosshair flex-col justify-end rounded-t-sm transition-colors ${
+                        isHovered ? "bg-[#1A1E1B]" : ""
+                      }`}
                     >
                       <div
-                        className="flex w-full flex-col overflow-hidden rounded-t-sm bg-[#232624]/40 transition-all"
+                        className={`flex w-full flex-col overflow-hidden rounded-t-sm transition-all ${
+                          isHovered ? "ring-1 ring-[#F2F1EC]/40" : "bg-[#232624]/40"
+                        }`}
                         style={{ height: `${hPct}%` }}
                       >
                         {blockPct > 0 && (
@@ -262,9 +296,9 @@ export function LiveTrafficPage({
                 })}
               </div>
               <div className="flex justify-between font-mono text-[11px] text-[#9E9E97]">
-                <span>{series[0]?.label} UTC</span>
-                <span>{series[Math.floor(series.length / 2)]?.label} UTC</span>
-                <span>{series[series.length - 1]?.label} UTC</span>
+                <span>{formatTimeIst(series[0]?.ts)} IST</span>
+                <span>{formatTimeIst(series[Math.floor(series.length / 2)]?.ts)} IST</span>
+                <span>{formatTimeIst(series[series.length - 1]?.ts)} IST</span>
               </div>
             </div>
           )}

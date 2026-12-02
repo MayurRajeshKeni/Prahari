@@ -81,8 +81,8 @@ flowchart TD
   - `GET /api/ml/telemetry` — Offline evaluation report, live p50/p99 ML inference latency, 5-bucket score histogram, and recent ML verdicts.
   - `GET /api/logs/recent` — Bounded 500-event Redis log buffer + `data/*.ckpt.json` batch pipeline checkpoint status.
   - `GET /api/settings`, `PATCH /api/settings`, `POST /api/settings/reset` — Live tuning and Redis persistence (`gateway:config`) of sliding-window quotas, XGBoost confidence thresholds, and `upstream_base_url`.
-- **Optional Admin Auth:** Set `ADMIN_API_KEY` in `.env` to protect all `/api/*` dashboard endpoints behind timing-safe `X-Admin-Key` / `Authorization: Bearer` validation (plus an in-UI unlock prompt when enabled).
-- **Configurable Reverse Proxy (`backend/routes/api.py`):** `/proxy` and `/proxy/{path:path}` forward protected traffic to `UPSTREAM_BASE_URL` (stripping hop-by-hop headers, forwarding `X-Forwarded-For`, returning `503`/`502` cleanly if unconfigured or unreachable).
+- **Security Hardening:** Set `ADMIN_API_KEY` in `.env` for timing-safe `X-Admin-Key` / `Authorization: Bearer` validation across `/api/*` admin routes, configure allowed origins via `CORS_ORIGINS`, and restrict `X-Forwarded-For` trust via `TRUSTED_PROXY_IPS` to prevent client IP spoofing.
+- **Configurable Reverse Proxy (`backend/routes/api.py`):** Protect any real backend service (e.g., set `UPSTREAM_BASE_URL=http://127.0.0.1:9000` in `.env` or Gateway Settings, then send client traffic through `http://127.0.0.1:8000/proxy/users` instead of `:9000` directly). Requests pass Tier 1 + Tier 2 security first before forwarding (`X-Forwarded-For` preserved, `503`/`502` on missing or unreachable upstreams). Leave blank to test built-in `/api/v1/*` routes only.
 
 ### 4.2. Streaming Log Pipeline & ML Training (`data_pipeline/`)
 - **Multi-Format Parser (`data_pipeline/log_parser.py`):** Supports `apache_access`, `apache_error`, and `linux` syslog formats in constant $O(1)$ memory (`10,000`-line chunks), backed by bounded `IPStateTracker` (`OrderedDict` LRU), CRC32-protected Write-Ahead Logging, and `--resume` checkpoint recovery.
@@ -90,7 +90,7 @@ flowchart TD
 
 ### 4.3. Security Command Center (`dashboard/`)
 Built with **React 19, TypeScript, Tailwind CSS v4, and `@componentry`** (`MagneticDock` matte dock, `AsciiFlow`, `KineticTextReveal`, `FlippingWordSwap`) across 6 code-split URL routes (`/` Home & interactive Mermaid Architecture, `/traffic`, `/blocklist`, `/ml`, `/logs`, `/settings`):
-- Includes `5m`/`15m`/`1h` window switching, `Live · 2s` polling toggle, isolated **Live Gateway Test Harness** (`Send 10x Ping` / `Simulate 404 Scan` / `Copy curl`), manual/bulk blocklist controls, upstream proxy configuration, and **Reset to Recommended**.
+- Includes `IST (Asia/Kolkata)` timestamps, `5m`/`15m`/`1h` window switching, `Live · 2s` polling toggle, interactive bar-bucket inspection, isolated **Live Gateway Test Harness** (`Send 10x Ping`, `Trigger 429 Quota`, `Simulate 404 Scan`, `Copy curl`), manual/bulk blocklist controls, upstream proxy configuration, and **Reset to Recommended**.
 
 ---
 
@@ -129,6 +129,7 @@ Prahari/
 ├── models/                          # Trained XGBoost JSON/PKL, feature_metadata.json, evaluation_metrics.json
 ├── scripts/
 │   ├── rate_limit.lua               # Atomic Sliding Window Lua script for Redis ZSETs
+│   ├── benchmark_gateway.py         # Async Python load & zero-leakage concurrency benchmark
 │   └── load_test.js                 # k6 multi-scenario concurrency & abuse benchmark
 ├── dashboard/                       # Vite + React 19 + TypeScript + Tailwind v4 Security Command Center
 ├── tests/                           # 32 pytest unit & live-Redis integration tests
@@ -176,17 +177,28 @@ npm install
 npm run dev
 ```
 
-### 3. Run Tests & Frontend Build
+### 3. Run Tests, Benchmark & Frontend Build
 ```bash
 # Full backend unit + live-Redis integration test suite (32 tests)
 python -m pytest -v
 
-# Frontend TypeScript check, Vite production build & linter
+# Async concurrency & zero-leakage benchmark (live Redis + in-process ASGI or --url)
+python -m scripts.benchmark_gateway --requests 1500 --concurrency 60
+
+# Frontend TypeScript check, Vite production build & zero-warning oxlint check
 npm --prefix dashboard run build
 npm --prefix dashboard run lint
 
-# Optional k6 load test (requires k6 installed)
+# Optional k6 load test (requires k6 binary)
 k6 run scripts/load_test.js
 ```
+
+### Verified Benchmark & Test Snapshot
+- **Pytest Suite:** `32 passed` (atomic Lua rate limiting, untrusted XFF spoofing defense, Tier 1/Tier 2 ML blocking, Redis config persistence, admin auth, and `/proxy/{path}` forwarding).
+- **Async Concurrency Benchmark (`scripts/benchmark_gateway.py` against live Redis):**
+  - `1,500` distributed benign requests (`concurrency=60`): **`432.6 req/s`**, `p50: 126.91 ms`, `p95: 142.95 ms` (`100%` HTTP `200`).
+  - `150` simultaneous single-IP burst requests (`limit=100`): **`100` allowed (`200`), `50` throttled (`429`), `0` quota leakage**.
+  - Tier 1 bot probe burst (`/.env`): blocked from Request `#1` onward (`[403, 403, 403, 403, 403]`).
+- **Frontend Build & Lint:** `tsc -b && vite build` clean (`261.70 kB` entry JS / `82.42 kB` gzip) and `oxlint` `0 warnings, 0 errors`.
 
 See [RUNBOOK.md](./RUNBOOK.md) for log parsing (`data_pipeline/log_parser.py`), model retraining (`data_pipeline/train_model.py`), and environment variable details.

@@ -99,8 +99,7 @@ export function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  const refreshData = useCallback(async () => {
-    setIsRefreshing(true);
+  const fetchSnapshot = useCallback(async () => {
     try {
       const [h, s, b] = await Promise.all([
         api.getHealth(),
@@ -127,15 +126,29 @@ export function App() {
       } else {
         setError(err instanceof Error ? err.message : "Failed to reach gateway backend");
       }
-    } finally {
-      setIsRefreshing(false);
     }
   }, [activeView, logStatusFilter, range, settingsData]);
 
+  const refreshData = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await fetchSnapshot();
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [fetchSnapshot]);
+
   // Initial fetch + refresh on view/filter/range changes
   useEffect(() => {
-    void refreshData();
-  }, [refreshData]);
+    let active = true;
+    const run = async () => {
+      if (active) await fetchSnapshot();
+    };
+    void run();
+    return () => {
+      active = false;
+    };
+  }, [fetchSnapshot]);
 
   // Load settings explicitly whenever switching to settings tab
   useEffect(() => {
@@ -156,10 +169,10 @@ export function App() {
   useEffect(() => {
     if (!livePolling || authRequired) return;
     const timer = window.setInterval(() => {
-      void refreshData();
+      void fetchSnapshot();
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [livePolling, authRequired, refreshData]);
+  }, [livePolling, authRequired, fetchSnapshot]);
 
   const handleUnlockAdmin = async (e: FormEvent) => {
     e.preventDefault();

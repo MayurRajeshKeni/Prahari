@@ -13,23 +13,66 @@
 
 ---
 
-## Environment Setup
+## 1. Quick Start (Copy-Paste Commands)
 
+### Step 1: Clone the Repository
 ```bash
 git clone https://github.com/MayurRajeshKeni/Prahari.git
 cd Prahari
-
-python -m venv .venv
-# Windows PowerShell:
-.venv\Scripts\Activate.ps1
-# Linux/macOS:
-source .venv/bin/activate
-
-pip install -r requirements.txt
-cp .env.example .env
 ```
 
-### Key `.env` Variables
+### Step 2: Install Dependencies & Create `.env`
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txtesxit
+Copy-Item .env.example .env
+npm --prefix dashboard install
+```
+
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+npm --prefix dashboard install
+```
+
+### Step 3: Run the Program (3 Terminals)
+
+**Terminal 1 — Start Redis:**
+```bash
+# WSL2 Ubuntu / Linux:
+sudo service redis-server start && redis-cli ping
+
+# Or Docker (Windows / macOS / Linux):
+docker run -d --name prahari-redis -p 6379:6379 redis:7-alpine
+```
+
+**Terminal 2 — Start the FastAPI Gateway (`http://127.0.0.1:8000`):**
+```powershell
+# Windows (PowerShell):
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+```
+```bash
+# Linux / macOS:
+.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+```
+*(For multi-worker mode with Redis Pub/Sub cache sync, replace `--reload` with `--workers 4`.)*
+
+**Terminal 3 — Start the React Dashboard (`http://localhost:5173`):**
+```bash
+npm --prefix dashboard run dev
+```
+
+Open **`http://localhost:5173`** in your browser.
+
+---
+
+## Configuration (`.env`)
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `REDIS_URL` | `redis://localhost:6379/0` | Async Redis pool target |
@@ -39,40 +82,13 @@ cp .env.example .env
 | `ML_BLOCK_TTL_SECONDS` | `300` | Auto-blacklist 403 TTL in seconds |
 | `ML_MIN_REQUESTS_FOR_BLOCK` | `3` | Minimum requests before auto-blacklisting |
 | `ADMIN_API_KEY` | *(empty)* | Optional secret token required as `X-Admin-Key` for `/api/*` admin routes |
+| `CORS_ORIGINS` | `http://localhost:5173,...` | Comma-separated allowed CORS origins for dashboard/API clients |
+| `TRUSTED_PROXY_IPS` | `127.0.0.1,::1,testclient` | Reverse-proxy IPs/CIDRs permitted to supply `X-Forwarded-For` |
 | `UPSTREAM_BASE_URL` | *(empty)* | Target origin for `/proxy/{path:path}` forwarding (e.g. `http://127.0.0.1:9000`) |
 
 ---
 
-## Running the Full Stack
-
-### 1. Start Redis
-```bash
-# WSL2 Ubuntu / Linux:
-sudo service redis-server start
-redis-cli ping   # Expect: PONG
-
-# Or Docker:
-docker run -d --name prahari-redis -p 6379:6379 redis:7-alpine
-```
-
-### 2. Start the FastAPI Gateway
-```bash
-# Windows PowerShell:
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
-
-# Multi-worker mode (cache & settings stay synced via Redis Pub/Sub):
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 4
-```
-
-### 3. Start the React Command Center
-```bash
-cd dashboard
-npm install
-npm run dev
-# Open http://localhost:5173
-```
-
-### 4. Verify Live Health & Reverse Proxy
+## Verify Live Health & Reverse Proxy
 ```bash
 curl http://127.0.0.1:8000/health
 curl -i -H "X-API-Key: test-client" http://127.0.0.1:8000/api/v1/ping
@@ -83,17 +99,27 @@ curl -i http://127.0.0.1:8000/proxy/your-upstream-endpoint
 
 ---
 
-## Testing & Verification
+## Testing & Build Verification
 
-```bash
-# Full backend unit + live Redis integration test suite (32 tests):
+**Windows (PowerShell):**
+```powershell
 .\.venv\Scripts\python.exe -m pytest -v
-
-# Frontend TypeScript check, Vite production bundle & linter:
 npm --prefix dashboard run build
 npm --prefix dashboard run lint
+```
 
-# High-concurrency & bot probe benchmark (requires k6 binary):
+**Linux / macOS:**
+```bash
+.venv/bin/python -m pytest -v
+npm --prefix dashboard run build
+npm --prefix dashboard run lint
+```
+
+```bash
+# Async load, latency & zero-leakage concurrency benchmark (built into .venv):
+.\.venv\Scripts\python.exe -m scripts.benchmark_gateway --requests 1500 --concurrency 60
+
+# Optional k6 load test (requires k6 binary):
 k6 run scripts/load_test.js
 ```
 

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { formatTimeUtc, type MlTelemetryResponse } from "@/lib/api";
+import { formatTimeIst, type MlTelemetryResponse } from "@/lib/api";
 
 interface MlTelemetryPageProps {
   data: MlTelemetryResponse | null;
@@ -189,7 +189,7 @@ export function MlTelemetryPage({ data }: MlTelemetryPageProps) {
           <table className="w-full border-collapse text-left">
             <thead>
               <tr className="border-b border-[#232624] bg-[#0E100F]/60 font-mono text-xs text-[#9E9E97]">
-                <th className="px-5 py-3 font-medium">Timestamp (UTC)</th>
+                <th className="px-5 py-3 font-medium">Timestamp (IST)</th>
                 <th className="px-4 py-3 font-medium">Client Identifier</th>
                 <th className="px-4 py-3 font-medium">Endpoint</th>
                 <th className="px-4 py-3 font-medium">Score</th>
@@ -209,7 +209,7 @@ export function MlTelemetryPage({ data }: MlTelemetryPageProps) {
                 rows.map((ev, i) => (
                   <tr key={`${ev.timestamp}-${i}`} className="hover:bg-[#1A1E1B]">
                     <td className="px-5 py-3 font-mono text-xs tabular-nums text-[#9E9E97]">
-                      {formatTimeUtc(ev.timestamp)}
+                      {formatTimeIst(ev.timestamp)}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-[#F2F1EC]">
                       {ev.identifier}

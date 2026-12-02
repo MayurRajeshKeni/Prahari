@@ -101,15 +101,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Enable CORS for local React dashboard (localhost:5173) and external API clients
+# Enable strict CORS for configured dashboard / API client origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "*",
-    ],
+    allow_origins=settings.cors_origins_list,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

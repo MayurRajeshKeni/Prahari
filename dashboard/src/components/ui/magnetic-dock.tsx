@@ -111,11 +111,13 @@ function DockItem({
     const [isHovered, setIsHovered] = React.useState(false)
     const [isFocused, setIsFocused] = React.useState(false)
     // The magnified width is a motion value, which cannot be resolved on the
-    // server. Rendering it during SSR produces "56px" from the server and 56 on
-    // the client — a hydration mismatch. Hold the resting size until mount, when
-    // both sides agree, then let the motion value take over.
-    const [isMounted, setIsMounted] = React.useState(false)
-    React.useEffect(() => setIsMounted(true), [])
+    // server. Use useSyncExternalStore so SSR stays false and client is true
+    // without triggering an effect-driven state update.
+    const isMounted = React.useSyncExternalStore(
+        () => () => {},
+        () => true,
+        () => false
+    )
     const showLabel = showLabels && (isHovered || isFocused)
     const isVertical = position === "left" || position === "right"
     const edge = EDGE[position]

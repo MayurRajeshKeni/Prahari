@@ -116,7 +116,15 @@ def test_client_identifier_resolution():
     })
     assert get_client_identifier(req2) == "ip:203.0.113.195"
 
-    # 3. X-API-Key takes highest precedence
+    # 3. Untrusted direct peer must NOT be allowed to spoof X-Forwarded-For
+    req_spoof = Request({
+        "type": "http",
+        "client": ("198.51.100.25", 443),
+        "headers": [(b"x-forwarded-for", b"10.0.0.1")],
+    })
+    assert get_client_identifier(req_spoof) == "ip:198.51.100.25"
+
+    # 4. X-API-Key takes highest precedence
     req3 = Request({
         "type": "http",
         "client": ("127.0.0.1", 12345),

@@ -245,7 +245,9 @@ export const api = {
     apiFetch<GatewaySettings & { reset: boolean }>("/api/settings/reset", {
       method: "POST",
     }),
-  simulateTraffic: async (mode: "normal" | "bot_burst"): Promise<{ sent: number; ok: number; limited: number; blocked: number; label: string }> => {
+  simulateTraffic: async (
+    mode: "normal" | "rate_limit" | "bot_burst",
+  ): Promise<{ sent: number; ok: number; limited: number; blocked: number; label: string }> => {
     const suffix = Math.floor(10 + Math.random() * 230);
     if (mode === "normal") {
       const demoKey = `demo-client-${suffix}`;
@@ -262,6 +264,42 @@ export const api = {
         limited: results.filter((s) => s === 429).length,
         blocked: results.filter((s) => s === 403).length,
         label: `key:${demoKey}`,
+      };
+    }
+
+    if (mode === "rate_limit") {
+      let maxReq = 100;
+      try {
+        const cfg = await apiFetch<GatewaySettings>("/api/settings");
+        maxReq = cfg.rate_limit_max_requests;
+      } catch {
+        // fallback to default 100
+      }
+      if (maxReq > 250) {
+        throw new Error(
+          `Current Max Requests (${maxReq}) > 250; lower limit in Settings or run k6 / benchmark_gateway.py.`,
+        );
+      }
+      const burstKey = `demo-quota-${suffix}`;
+      const totalToSend = maxReq + 5;
+      const results: number[] = [];
+      for (let i = 0; i < totalToSend; i += 25) {
+        const batchCount = Math.min(25, totalToSend - i);
+        const batch = await Promise.all(
+          Array.from({ length: batchCount }, () =>
+            fetch(`${API_BASE}/api/v1/ping`, {
+              headers: { "X-API-Key": burstKey },
+            }).then((r) => r.status),
+          ),
+        );
+        results.push(...batch);
+      }
+      return {
+        sent: results.length,
+        ok: results.filter((s) => s === 200).length,
+        limited: results.filter((s) => s === 429).length,
+        blocked: results.filter((s) => s === 403).length,
+        label: `key:${burstKey}`,
       };
     }
 
@@ -300,9 +338,16 @@ export function formatTtl(seconds: number): string {
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 }
 
-export function formatTimeUtc(tsSec?: number): string {
+const IST_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+export function formatTimeIst(tsSec?: number): string {
   if (!tsSec) return "—";
-  const d = new Date(tsSec * 1000);
-  return d.toISOString().slice(11, 19);
+  return IST_FORMATTER.format(new Date(tsSec * 1000));
 }
 

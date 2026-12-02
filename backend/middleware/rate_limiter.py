@@ -1,3 +1,4 @@
+import ipaddress
 import time
 import uuid
 import math
@@ -86,26 +87,44 @@ EXEMPT_PATHS: Set[str] = {
 EXEMPT_PREFIXES = ("/api/blocklist/", "/api/settings/")
 
 
+def _is_trusted_proxy(peer_host: str) -> bool:
+    """Return True if direct TCP peer is an allowed reverse-proxy hop."""
+    trusted = settings.trusted_proxy_set
+    if "*" in trusted or peer_host in trusted:
+        return True
+    try:
+        peer_ip = ipaddress.ip_address(peer_host)
+    except ValueError:
+        return False
+    for candidate in trusted:
+        if "/" in candidate:
+            try:
+                if peer_ip in ipaddress.ip_network(candidate, strict=False):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def get_client_identifier(request: Request) -> str:
     """
     Extract a unique client identifier from the request.
-    Prioritizes API Key header, followed by X-Forwarded-For, then direct client IP.
+    Prioritizes API Key header, then X-Forwarded-For ONLY from trusted proxy hops,
+    falling back to direct socket peer IP to prevent X-Forwarded-For spoofing.
     """
     api_key = request.headers.get("X-API-Key")
     if api_key:
         return f"key:{api_key.strip()}"
 
+    peer_host = request.client.host if (request.client and request.client.host) else "127.0.0.1"
     forwarded_for = request.headers.get("X-Forwarded-For")
-    if forwarded_for:
-        # Take the first IP if multiple are chained in X-Forwarded-For
+    if forwarded_for and _is_trusted_proxy(peer_host):
+        # Take the leftmost client IP only when forwarded by a trusted proxy hop
         client_ip = forwarded_for.split(",")[0].strip()
         if client_ip:
             return f"ip:{client_ip}"
 
-    if request.client and request.client.host:
-        return f"ip:{request.client.host}"
-
-    return "ip:127.0.0.1"
+    return f"ip:{peer_host}"
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

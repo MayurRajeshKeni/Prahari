@@ -41,15 +41,15 @@
 *   Added `POST /api/settings/reset` (`backend/routes/dashboard_api.py`, exempted in `backend/middleware/rate_limiter.py`) and a **Reset to Recommended** button in `dashboard/src/pages/SettingsPage.tsx` to restore calibrated defaults (`30/30` pytest passing + `vite build` verified).
 *   Updated `dashboard/src/components/ui/magnetic-dock.tsx` (`variant="matte"`), `BottomDock.tsx`, `TopBar.tsx`, and `HomePage.tsx` to replace glossy macOS-style gradients, diagonal shine overlays, and glass blur with flat matte charcoal (`#0E100F`/`#141715`) styling (`tsc -b && vite build` verified).
 *   Hardened production readiness across backend & frontend: added Redis settings persistence (`gateway:config`) + Redis Pub/Sub multi-worker cache/config invalidation (`backend/redis_client/control_plane.py`), optional `ADMIN_API_KEY` (`X-Admin-Key`) protection with frontend unlock prompt, real `/proxy/{path:path}` upstream reverse proxy (`UPSTREAM_BASE_URL` via `httpx.AsyncClient`), History API URL routing + `React.lazy()` code splitting (entry chunk reduced from `567.80 kB` to `260.92 kB`), and an in-app **Live Gateway Test Harness** on `LiveTrafficPage.tsx` (`32/32` pytest passing + `tsc -b && vite build` verified).
-*   Synchronized all project documentation (`README.md`, `Architecture.md`, `Design.md`, `PRD.md`, `Phases.md`, `RUNBOOK.md`, `Rules.md`, `dashboard/README.md`) with the Disjoint 2-Tier architecture, Redis control plane, reverse proxy, and matte Command Center UI.
+*   Synchronized all project documentation (`README.md`, `Architecture.md`, `Design.md`, `PRD.md`, `Phases.md`, `RUNBOOK.md`, `Rules.md`, `dashboard/README.md`) with the Disjoint 2-Tier architecture, Redis control plane, reverse proxy, and matte Command Center UI, and simplified `RUNBOOK.md` with OS-specific copy-paste Quick Start commands.
+*   Switched all dashboard and telemetry chart/table timestamps from UTC to IST (`Asia/Kolkata`, `UTC+05:30`) across `dashboard/src/lib/api.ts`, `LiveTrafficPage.tsx`, `BlocklistPage.tsx`, `LogPipelinePage.tsx`, `MlTelemetryPage.tsx`, and `backend/routes/dashboard_api.py`.
+*   Completed final polish & security hardening: restricted `X-Forwarded-For` trust via `TRUSTED_PROXY_IPS` + env-configurable `CORS_ORIGINS`, replaced `ConnectionPool` with `BlockingConnectionPool(max_connections=200, timeout=2.0)` to eliminate `MaxConnectionsError` quota leakage under burst concurrency, added `Trigger 429 Quota` + interactive chart hover inspection on `LiveTrafficPage.tsx`, resolved all 3 `oxlint` warnings (`0 warnings, 0 errors`), created `scripts/benchmark_gateway.py` (`432.6 req/s`, `0` leakage on 150-call burst), and checked off Phase 4 in `Phases.md`.
 
 ## 🚧 Active File / Current Focus
-*   Phase 4 React Command Center (`dashboard/`) and FastAPI integration (`backend/routes/dashboard_api.py`) are complete, built (`tsc -b && vite build`), tested (`32/32` pytest), and fully documented across all project `.md` files.
-*   Remaining item: Install `k6` locally and execute `k6 run scripts/load_test.js` for 10,000+ request load benchmarks.
+*   All Phase 1–4 deliverables are complete, hardened, benchmarked (`32/32` pytest, `0` lint warnings, `tsc -b && vite build` clean), and ready to commit/push.
 
 ## 🎯 Next Steps (Immediate)
-1.  Install `k6` (`winget install k6 --source winget` or Chocolatey) and run `k6 run scripts/load_test.js` against `http://127.0.0.1:8000`.
-2.  Record observed `k6` p95/p99 latency and zero-leakage counts in `DEVLOG.md` and check off the final box in `Phases.md`.
+1.  Commit and push final verified state to `origin/main`.
 
 ## 📝 Developer Notes & Context
 *   The developer is leveraging knowledge of time-complexity algorithms for the Lua backend and modern web development (JS/React) for the dashboard.

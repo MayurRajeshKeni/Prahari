@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { AlertTriangle, Check, RotateCcw, Save } from "lucide-react";
 import type { GatewaySettings } from "@/lib/api";
 
@@ -9,41 +9,64 @@ interface SettingsPageProps {
   onFlushBlocklist: () => Promise<number>;
 }
 
-export function SettingsPage({
+export function SettingsPage(props: SettingsPageProps) {
+  const [notice, setNotice] = useState<{ type: "ok" | "err"; msg: string } | null>(null);
+  const settingsKey = props.settings
+    ? `${props.settings.rate_limit_window_seconds}-${props.settings.rate_limit_max_requests}-${props.settings.ml_enabled}-${props.settings.ml_threshold}-${props.settings.ml_block_ttl_seconds}-${props.settings.ml_min_requests_for_block}-${props.settings.upstream_base_url ?? ""}`
+    : "loading";
+
+  return (
+    <SettingsForm
+      key={settingsKey}
+      {...props}
+      notice={notice}
+      onNotice={setNotice}
+    />
+  );
+}
+
+interface SettingsFormProps extends SettingsPageProps {
+  notice: { type: "ok" | "err"; msg: string } | null;
+  onNotice: (next: { type: "ok" | "err"; msg: string } | null) => void;
+}
+
+function SettingsForm({
   settings,
   onSave,
   onReset,
   onFlushBlocklist,
-}: SettingsPageProps) {
-  const [windowSec, setWindowSec] = useState("60");
-  const [maxRequests, setMaxRequests] = useState("100");
-  const [mlEnabled, setMlEnabled] = useState(true);
-  const [mlThreshold, setMlThreshold] = useState("0.7558");
-  const [mlBlockTtl, setMlBlockTtl] = useState("300");
-  const [mlMinReqs, setMlMinReqs] = useState("3");
-  const [upstreamUrl, setUpstreamUrl] = useState("");
+  notice,
+  onNotice,
+}: SettingsFormProps) {
+  const [windowSec, setWindowSec] = useState(() =>
+    String(settings?.rate_limit_window_seconds ?? 60),
+  );
+  const [maxRequests, setMaxRequests] = useState(() =>
+    String(settings?.rate_limit_max_requests ?? 100),
+  );
+  const [mlEnabled, setMlEnabled] = useState(() => settings?.ml_enabled ?? true);
+  const [mlThreshold, setMlThreshold] = useState(() =>
+    String(settings?.ml_threshold ?? 0.7558),
+  );
+  const [mlBlockTtl, setMlBlockTtl] = useState(() =>
+    String(settings?.ml_block_ttl_seconds ?? 300),
+  );
+  const [mlMinReqs, setMlMinReqs] = useState(() =>
+    String(settings?.ml_min_requests_for_block ?? 3),
+  );
+  const [upstreamUrl, setUpstreamUrl] = useState(
+    () => settings?.upstream_base_url ?? "",
+  );
 
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [confirmFlush, setConfirmFlush] = useState(false);
   const [flushing, setFlushing] = useState(false);
-  const [notice, setNotice] = useState<{ type: "ok" | "err"; msg: string } | null>(null);
-
-  useEffect(() => {
-    if (!settings) return;
-    setWindowSec(String(settings.rate_limit_window_seconds));
-    setMaxRequests(String(settings.rate_limit_max_requests));
-    setMlEnabled(settings.ml_enabled);
-    setMlThreshold(String(settings.ml_threshold));
-    setMlBlockTtl(String(settings.ml_block_ttl_seconds));
-    setMlMinReqs(String(settings.ml_min_requests_for_block));
-    setUpstreamUrl(settings.upstream_base_url ?? "");
-  }, [settings]);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    setNotice(null);
+    onNotice(null);
     try {
       const parsedWin = Number.parseInt(windowSec, 10);
       const parsedMax = Number.parseInt(maxRequests, 10);
@@ -62,12 +85,12 @@ export function SettingsPage({
         ml_min_requests_for_block: Math.max(1, Number.isNaN(parsedMinReqs) ? 3 : parsedMinReqs),
         upstream_base_url: upstreamUrl.trim(),
       });
-      setNotice({
+      onNotice({
         type: "ok",
         msg: "Gateway configuration updated live & persisted to Redis across workers.",
       });
     } catch (err) {
-      setNotice({
+      onNotice({
         type: "err",
         msg: err instanceof Error ? err.message : "Failed to save configuration",
       });
@@ -78,15 +101,15 @@ export function SettingsPage({
 
   const handleReset = async () => {
     setResetting(true);
-    setNotice(null);
+    onNotice(null);
     try {
       await onReset();
-      setNotice({
+      onNotice({
         type: "ok",
         msg: "Restored recommended gateway and calibrated XGBoost defaults.",
       });
     } catch (err) {
-      setNotice({
+      onNotice({
         type: "err",
         msg: err instanceof Error ? err.message : "Failed to reset configuration",
       });
@@ -101,16 +124,16 @@ export function SettingsPage({
       return;
     }
     setFlushing(true);
-    setNotice(null);
+    onNotice(null);
     try {
       const removed = await onFlushBlocklist();
       setConfirmFlush(false);
-      setNotice({
+      onNotice({
         type: "ok",
         msg: `Flushed ${removed} active blocklist key(s) from Redis and cleared local cache.`,
       });
     } catch (err) {
-      setNotice({
+      onNotice({
         type: "err",
         msg: err instanceof Error ? err.message : "Failed to flush blocklist",
       });

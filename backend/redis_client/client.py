@@ -29,8 +29,10 @@ async def init_redis(client: Optional[aioredis.Redis] = None) -> aioredis.Redis:
         _redis_client = client
     else:
         logger.info(f"Connecting to Redis at {settings.REDIS_URL}...")
-        _redis_pool = aioredis.ConnectionPool.from_url(
+        _redis_pool = aioredis.BlockingConnectionPool.from_url(
             settings.REDIS_URL,
+            max_connections=settings.REDIS_MAX_CONNECTIONS,
+            timeout=settings.REDIS_POOL_TIMEOUT,
             socket_timeout=settings.REDIS_SOCKET_TIMEOUT,
             socket_connect_timeout=settings.REDIS_CONNECT_TIMEOUT,
             decode_responses=True,

@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import {
-  formatTimeUtc,
+  formatTimeIst,
   formatTtl,
   type BlocklistResponse,
 } from "@/lib/api";
@@ -258,7 +258,7 @@ export function BlocklistPage({
                 <th className="px-4 py-3 font-medium">Trigger Reason</th>
                 <th className="px-4 py-3 font-medium">Score</th>
                 <th className="px-4 py-3 font-medium">TTL Remaining</th>
-                <th className="px-4 py-3 font-medium">Created (UTC)</th>
+                <th className="px-4 py-3 font-medium">Created (IST)</th>
                 <th className="px-5 py-3 text-right font-medium">Action</th>
               </tr>
             </thead>
@@ -310,7 +310,7 @@ export function BlocklistPage({
                       {formatTtl(entry.ttl_seconds)}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs tabular-nums text-[#9E9E97]">
-                      {formatTimeUtc(entry.blocked_at)}
+                      {formatTimeIst(entry.blocked_at)}
                     </td>
                     <td className="px-5 py-3 text-right">
                       <button
