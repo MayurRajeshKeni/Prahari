@@ -263,6 +263,7 @@ Built the full-stack Project Prahari React Command Center (`dashboard/`) and wir
     - Added `TRUSTED_PROXY_IPS` (`ipaddress` / CIDR validation in `get_client_identifier`) to prevent untrusted `X-Forwarded-For` spoofing and configurable `CORS_ORIGINS` (replacing wildcard `"*"`).
     - Added **Trigger 429 Quota** simulation and custom IST bar-hover inspection to `LiveTrafficPage.tsx`, refactored `SettingsPage.tsx`, `App.tsx`, and `magnetic-dock.tsx` to achieve `oxlint` **`0 warnings, 0 errors`**.
     - Executed `python -m scripts.benchmark_gateway --requests 1500 --concurrency 60` against live Redis: **`432.6 req/s`**, `p50: 126.91 ms`, `p95: 142.95 ms`, `150` concurrent single-IP burst → `100` `200`, `50` `429`, **`0` leakage**, and `5/5` `403` bot probe blocks.
+12. **Portfolio Repo Hygiene & Spec Upgrades (`PRD.md`, `Architecture.md`, `README.md`, `RUNBOOK.md`):** Upgraded `PRD.md` (threat model, personas, `FR-01`–`FR-07`, observed SLOs) and `Architecture.md` (two-plane diagram, request `sequenceDiagram`, Redis keyspace contract, failure-mode matrix), added `.env` production security disclaimers (`ADMIN_API_KEY`, JWT/RBAC note, `CORS_ORIGINS`, `TRUSTED_PROXY_IPS`), appended this engineering retrospective, and removed internal AI session scratch/prompt files (`UPDATE_PROMPT.md`, `Rules.md`, `Memory.md`).
 
 ## 2. Significance & Engineering Purpose
 Separating real-time telemetry (`metrics:ts:*`, `metrics:gateway:events`, `blocklist:*`) into Redis lists/hashes with bounded sizes (`LTRIM 0 499`) and TTLs lets the dashboard poll every `2s` without slowing down proxied API traffic or growing Redis memory unboundedly. Dynamic `app.state.gateway_config` lets operators tune rate-limit windows and XGBoost confidence thresholds live without restarting Uvicorn.
@@ -291,3 +292,89 @@ Using a generic dashboard template with mocked client-side JSON or unimplemented
 
 **Q:** How is Redis memory bounded when recording live request logs for the UI?  
 **A:** `record_gateway_event()` uses `LPUSH` + `LTRIM 0 499` (a fixed 500-event ring buffer) and sets TTLs on both `metrics:ts:*` buckets (`3600s`) and `metrics:ml:latencies` (`3600s`).
+
+---
+
+# Engineering Retrospective (1st-Person Reflections, Trade-offs & Interview Prep)
+
+## 1. Architecture & Tool Choices (Why These, What Alternatives I Rejected)
+
+* **FastAPI (Python) instead of Flask, Django, or Go:**
+  * *Why chosen:* FastAPI gives native `async/await` event-loop concurrency (`uvicorn`) for high I/O workloads alongside direct access to Python's ML ecosystem (`xgboost`, `numpy`, `pandas`).
+  * *Alternatives rejected:* **Django/Flask** (synchronous WSGI defaults add thread overhead under async Redis/HTTP calls and bring ORM bloat we don't need) and **Go/Rust** (faster raw HTTP parsing, but calling Python XGBoost models would require gRPC/ONNX sidecars, complicating the stack unnecessarily for v1).
+* **Redis Sorted Sets (`ZSET`) + Lua Scripts (`scripts/rate_limit.lua`) instead of `INCR` Fixed Windows, Token Bucket, or Python Dictionaries:**
+  * *Why chosen:* Storing millisecond timestamps in a `ZSET` gives an exact rolling window with zero "boundary burst" spikes (unlike simple `INCR` counters at `00:59`/`01:00`). Executing prune + count + insert inside a single-threaded Redis Lua script (`EVALSHA`) eliminates Time-of-Check to Time-of-Use (TOCTOU) race conditions across workers.
+  * *Alternatives rejected:* **Python dicts** break as soon as you run >1 worker process; **Redis `INCR` fixed windows** let attackers double their quota across minute boundaries; **SQL databases** are too slow on the request hot path.
+* **XGBoost + Pre-Ordered `NumPy` Vectors instead of Pure Regex Rules or Deep Learning (LSTM/Transformers):**
+  * *Why chosen:* Tabular behavioral features (`request_velocity`, `ip_4xx_ratio`, `ip_404_ratio`, `url_path_entropy`, `is_static`) separate scrapers cleanly without needing GPU inference. Running `predict_proba` on pre-allocated `float32` NumPy arrays runs in sub-millisecond CPU time.
+  * *Alternatives rejected:* **Pure regex/IP rules** catch naive scripts (`curl`) easily, but fail against slow scrapers that spoof Chrome headers; **Deep Learning / RNNs** add massive inference latency and training cost for 14 tabular features where tree ensembles already excel.
+* **Disjoint 2-Tier Screening (`Tier 1` Gate + `Tier 2` `BackgroundTasks`) instead of Inline ML Blocking:**
+  * *Why chosen:* Checking XGBoost *before* proxying would add ML latency to every normal user. Keeping Tier 1 purely $O(1)$ deterministic (Redis blocklist, Lua quota, stateless `/.env` probe guard) adds **0 ms ML latency** to user responses while Tier 2 scores asynchronously post-response and bans bots from Request `#4+`.
+* **Redis Persistence (`gateway:config`) + Redis Pub/Sub (`prahari:control_channel`) instead of Postgres/SQLite:**
+  * *Why chosen:* Redis was already mandatory for rate limiting and telemetry. Persisting live settings JSON in `gateway:config` and broadcasting cache evictions over `prahari:control_channel` solved multi-worker drift without adding another database server.
+* **Immediate-Update WAL + Byte-Offset Checkpoints (`log_parser.py`) instead of Full-File `pandas.read_csv()`:**
+  * *Why chosen:* Reading multi-GB server logs into memory causes OOM kills. Combining 10,000-line streaming chunks with CRC32 WAL + atomic checkpoints gives true $O(1)$ RAM and crash recovery (`--resume`).
+* **Vite + React 19 + Tailwind CSS v4 + `@componentry` instead of Server-Side Templates or Heavy Enterprise UI Kits:**
+  * *Why chosen:* Clean, lightweight matte editorial dashboard with route-level `React.lazy()` code splitting (`261.70 kB` entry JS), zero unnecessary chart bloat, and strict 1:1 mapping between every UI button and a real FastAPI endpoint.
+
+---
+
+## 2. Problems I Faced While Building (1st-Person Story)
+
+1. **False $O(1)$ Memory Claim & Missing Crash Recovery (`log_parser.py`):**
+   * *Problem:* Early on, `read_logs_chunked()` read 10k lines at a time, yet `process_logs()` collected every chunk into `all_chunks = []` in RAM before writing the CSV at the end—meaning large files would still crash with OOM and lose all progress. Also, Python's text-mode `for line in f:` disabled `f.tell()` byte offsets.
+   * *Fix:* I rewrote ingestion to open files in binary mode (`'rb'`) with `readline()`, append chunks directly to disk, track bounded cross-chunk IP state via an `OrderedDict` LRU (`IPStateTracker`), and implement a CRC32 Immediate-Update Write-Ahead Log + atomic temp-file checkpoints (`os.fsync` + `os.replace`) with `--resume` recovery.
+2. **Data Leakage & Fake 100% ML Scores (`train_model.py`):**
+   * *Problem:* Initially, `train_model.py` generated labels using hardcoded feature formulas (`is_bot_ua == 1`) and split rows randomly—so the model memorized synthetic heuristics and saw the same IPs in both train and test sets.
+   * *Fix:* I moved ground-truth labels out into external actor metadata (`access_labels.csv`), added stealthy bots and ~8% benign 404 noise, switched to IP-disjoint `StratifiedGroupKFold`, added L1/L2 XGBoost regularization (`reg_alpha=2.0`, `reg_lambda=8.0`, `max_depth=4`), and calibrated the decision threshold via Precision-Recall curves (`0.7558`).
+3. **Coupled Security Tiers & Duplicate Redis Reads:**
+   * *Problem:* Mixing heuristic flags directly inside live ML features or reading Redis behavioral state twice slowed down requests and diluted the ML model's role.
+   * *Fix:* I strictly decoupled **Tier 1** (Redis blocklist, Lua quota, stateless exploit-probe signature guard) from **Tier 2** (`BackgroundTasks` async ML reading Redis telemetry once post-response).
+4. **Vite Startup Errors, Hallucinated UI Buttons & Glossy Mismatch (`dashboard/`):**
+   * *Problem:* During frontend setup, Vite hit ESM `__dirname` errors, Stitch AI generated fake controls (`Kafka Lag`, `ClickHouse`, `SIEM Webhook`), and the dock had glossy macOS gradients clashing with our matte theme.
+   * *Fix:* Switched `vite.config.ts` to `import.meta.dirname`, removed every fake UI widget so 100% of buttons hit live FastAPI routes, added a flat `"matte"` variant to `MagneticDock`, switched timestamps to IST (`Asia/Kolkata`), and cleared all React Compiler `oxlint` warnings (`0 warnings, 0 errors`).
+5. **`403` / `404` Errors on New Admin Routes (`SettingsPage.tsx`):**
+   * *Problem:* When testing the new **Reset to Recommended** button, `/api/settings/reset` returned `403 Access forbidden` because an older `uvicorn` process (started without `--reload`) didn't have the new route or its `EXEMPT_PATHS` entry yet while `127.0.0.1` had been temporarily blacklisted during probe testing.
+   * *Fix:* Added `/api/settings/` exemption prefix, updated [RUNBOOK.md](./RUNBOOK.md) to always launch `uvicorn --reload`, and built an isolated **Live Gateway Test Harness** using synthetic `X-API-Key` / `198.51.100.*` headers so local testing never locks out localhost.
+6. **Silent Connection Pool Quota Leakage Under Real Burst Load (`backend/redis_client/client.py`):**
+   * *Problem:* When I wrote and ran `scripts/benchmark_gateway.py` with 150 concurrent burst requests against live Redis, **all 150 got `200 OK` instead of stopping at 100 (`quota_leakage: 50`)**. Digging into logs revealed `redis.exceptions.MaxConnectionsError: Too many connections` on the default `ConnectionPool`, triggering the middleware's fail-open fallback.
+   * *Fix:* Replaced `ConnectionPool` with `BlockingConnectionPool.from_url(max_connections=200, timeout=2.0)` so concurrent burst coroutines cleanly share pooled sockets instead of failing open—reducing leakage to **`0`** at **`432.6 req/s`**.
+7. **`.gitignore` Blocking `package.json` & Trained JSON Models:**
+   * *Problem:* A blanket `*.json` rule in `.gitignore` hid `dashboard/package.json`, TypeScript configs, and `models/xgboost_abuse_model.json` right before pushing to GitHub.
+   * *Fix:* Added explicit `!dashboard/*.json`, `!dashboard/.oxlintrc.json`, and `!models/*.json` exceptions while keeping raw logs, WAL/checkpoint files, `*.pkl`, and `.env` ignored.
+
+---
+
+## 3. Known Trade-Offs & Real-World Drawbacks
+
+1. **`X-Forwarded-For` Spoofing Risk (and How `TRUSTED_PROXY_IPS` Mitigates It):**
+   * *Trade-off:* Trusting `X-Forwarded-For` blindly lets attackers bypass IP limits simply by changing a header. I mitigated this by adding `TRUSTED_PROXY_IPS` (`127.0.0.1,::1,testclient` locally) so direct untrusted socket peers cannot spoof it—**however**, in cloud deployment behind Nginx/AWS ALB, `TRUSTED_PROXY_IPS` *must* be updated cleanly to the load balancer's private CIDR range.
+2. **Optional `ADMIN_API_KEY` & Local-Friendly `CORS_ORIGINS` Defaults:**
+   * *Trade-off:* For zero-friction local setup, `ADMIN_API_KEY` defaults to empty in `.env.example` (allowing anyone reaching port `8000` locally to open `/settings` or `/blocklist`) and `CORS_ORIGINS` allows localhost origins. In real production, setting a strong `ADMIN_API_KEY` and strict domain origins in `.env` is mandatory—and for multi-admin teams, a single shared token would eventually need RBAC/JWT + audit logs.
+3. **In-Memory `_local_block_cache` (`429`) vs. Redis Lookups (`403`):**
+   * *Trade-off:* Caching `429` rejections in per-worker RAM saves Redis CPU during brute floods, and Redis Pub/Sub (`prahari:control_channel`) invalidates it on admin unblock/flush/settings updates. However: (a) Pub/Sub is fire-and-forget (if a worker temporarily disconnects from Pub/Sub, its short-circuit entry lingers until its `retry_after` TTL expires naturally), and (b) `403` ML blocklists always query Redis (`O(1)` lookup) rather than relying purely on local memory.
+4. **Fail-Open Rate Limiting Availability Choice:**
+   * *Trade-off:* When Redis goes down, `RateLimitMiddleware` fails **open** (allows traffic with `X-RateLimit-Error: Service Degraded`) to prioritize uptime over strict protection. High-security banking/auth gateways sometimes prefer **fail-closed** (`503`) on critical endpoints.
+5. **Memory Overhead of Sliding Window Log (`ZSET`) at Massive Scale:**
+   * *Trade-off:* Storing every single request timestamp in a `ZSET` is mathematically exact (`0` boundary spikes), whereas **Sliding Window Counters** (two fixed buckets + interpolation) or **Token Buckets** use constant 2 integers per user. At 10M active IPs with high limits (`10,000 req/min`), `ZSET` RAM grows linearly with `limit`.
+6. **Offline Static ML Model vs. Concept Drift:**
+   * *Trade-off:* XGBoost weights (`models/xgboost_abuse_model.json`) are trained offline and frozen until retrained. If attackers change behavior ("concept drift"), the gateway won't adapt automatically without scheduled offline retraining on newly collected logs (and synthetic Apache training logs don't capture every real-world browser quirk).
+7. **Local Process & Reverse Proxy Scope:**
+   * *Trade-off:* Prahari includes built-in test routes + a clean `/proxy/{path}` `httpx` forwarder, but does not implement WebSockets, gRPC tunneling, TLS termination (normally handled by Nginx/Envoy in front), or multi-region Redis replication (`Sentinel` / `Cluster`).
+
+---
+
+## 4. What to Study & Prepare Next for Interviews (B.Tech Engineering Roadmap)
+
+If an interviewer drills into Project Prahari on your resume, be ready to go deep on these 7 topics:
+
+1. **Rate-Limiting Algorithms & Memory Math:** Know exact pros/cons and space complexity of **Token Bucket** ($O(1)$), **Leaky Bucket** ($O(1)$), **Fixed Window Counter** ($O(1)$, boundary bursts), **Sliding Window Log (`ZSET` — what Prahari uses, $O(K)$)**, and **Sliding Window Counter** ($O(1)$ approximation).
+2. **Concurrency, Race Conditions & Connection Pooling:** Explain TOCTOU races, why Redis Lua executes atomically on Redis's single thread, and how a small default `ConnectionPool` failing silently can turn a fail-open circuit into a quota bypass (great real debugging story from this project!).
+3. **CAP Theorem & Failure Modes (`Fail-Open` vs `Fail-Closed`):** Why gateways choose Availability over Consistency during a cache outage on read routes vs. rejecting writes/logins (`Fail-Closed`).
+4. **OSI Layer 7 Proxying & IP Spoofing:** How `X-Forwarded-For` header chains work (`client, proxy1, proxy2`), why reading the leftmost untrusted value is dangerous unless filtered by trusted proxy hops, and what hop-by-hop HTTP headers (`Connection`, `Transfer-Encoding`, `Keep-Alive`) must never be blindly forwarded by proxies.
+5. **Latency Budgets & Async Decoupling:** How moving XGBoost from synchronous middleware into post-response `BackgroundTasks` protects p99 response latency (`0 ms` ML tax on allowed responses).
+6. **ML Evaluation Beyond Accuracy:** Why `Accuracy` is misleading on imbalanced bot datasets, how **IP-disjoint splitting** prevents data leakage across requests from the same attacker, and why tuning thresholds on a **Precision-Recall curve** controls false-positive bans on real users.
+7. **Natural Next Enhancements (If Asked "How Would You Scale This to Production?"):**
+   * Swap `uvicorn` standalone TLS for Envoy/Nginx TLS termination in front + Redis Cluster / Sentinel for HA.
+   * Export Prometheus `/metrics` + Grafana dashboards + OpenTelemetry distributed traces.
+   * Package with multi-stage `Dockerfile` + `docker-compose.yml` and GitHub Actions CI running `pytest` + `oxlint` + `vite build` on every PR.

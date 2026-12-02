@@ -163,6 +163,8 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
+> **Security Note (Local vs. Production):** `.env.example` leaves `ADMIN_API_KEY` empty and defaults `CORS_ORIGINS` and `TRUSTED_PROXY_IPS` for local development (`127.0.0.1` / `localhost:5173`). Before exposing Prahari publicly, set a strong `ADMIN_API_KEY` (or upgrade to per-operator JWT/RBAC keys with audit logging), lock `CORS_ORIGINS` to your production domain(s), and restrict `TRUSTED_PROXY_IPS` strictly to your edge load balancer / reverse-proxy CIDR.
+
 ### 2. Start Redis, FastAPI Gateway & React Dashboard
 ```bash
 # Terminal 1: Ensure Redis is running on localhost:6379

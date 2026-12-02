@@ -86,6 +86,8 @@ Open **`http://localhost:5173`** in your browser.
 | `TRUSTED_PROXY_IPS` | `127.0.0.1,::1,testclient` | Reverse-proxy IPs/CIDRs permitted to supply `X-Forwarded-For` |
 | `UPSTREAM_BASE_URL` | *(empty)* | Target origin for `/proxy/{path:path}` forwarding (e.g. `http://127.0.0.1:9000`) |
 
+> **Production Disclaimer:** `.env.example` ships with `ADMIN_API_KEY` blank and loopback proxy/CORS defaults for zero-friction local setup (note that Prahari also runs with matching code defaults even if `.env` isn't copied yet, though copying `.env.example` to `.env` gives you the full template). In any production deployment, you **must** set a strong `ADMIN_API_KEY` (or migrate to per-operator JWT/RBAC tokens for multi-admin teams), narrow `CORS_ORIGINS`, and set `TRUSTED_PROXY_IPS` strictly to your load balancer's private IP/CIDR.
+
 ---
 
 ## Verify Live Health & Reverse Proxy
