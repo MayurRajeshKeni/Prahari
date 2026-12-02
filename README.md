@@ -136,7 +136,7 @@ Prahari/
 ├── .env.example                     # Sample environment configuration
 ├── Architecture.md                  # System flow & multi-worker control plane specs
 ├── Design.md                        # Matte Charcoal editorial UI design tokens & layout
-├── Phases.md                        # Phase 1–4 roadmap & verification status
+├── PRD.md                           # Product & functional requirements matrix
 ├── RUNBOOK.md                       # Full-stack startup, parser, training & testing commands
 └── DEVLOG.md                        # Chronological engineering journal
 ```
