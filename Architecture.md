@@ -15,27 +15,27 @@ flowchart LR
     end
 
     subgraph Workers["FastAPI Gateway Workers (Uvicorn --workers N)"]
-        T1["Tier 1 Gate (0 ms ML Tax)\n1. Redis Blocklist (403)\n2. Local Cache (429)\n3. Lua ZSET Quota (429)\n4. Stateless Probe Guard (403)"]
-        Proxy["Router / Reverse Proxy\n(/api/v1/* & /proxy/{path})"]
-        T2["Tier 2 Async ML\n(BackgroundTasks)\n14-Feature Vector -> XGBoost"]
-        PubSub["Pub/Sub Listener Task\n(prahari:control_channel)"]
+        T1["Tier 1 Gate (0 ms ML): Blocklist 403 -> Local 429 -> Lua ZSET -> Probe Guard"]
+        Proxy["Router & Reverse Proxy (/api/v1/* and /proxy/*)"]
+        T2["Tier 2 Async ML (BackgroundTasks): 14 Features -> XGBoost"]
+        PubSub["Pub/Sub Listener (prahari:control_channel)"]
     end
 
     subgraph Redis["Redis 7.x State & Control Store"]
         RK_Rate["rate_limit:* (ZSET)"]
         RK_Block["blocklist:* (STRING + TTL)"]
-        RK_ML["ml_stats:* (HASH)\nml_urls:* (LIST <= 64)"]
-        RK_Met["metrics:ts:* (HASH)\nmetrics:gateway:events (LIST <= 500)"]
+        RK_ML["ml_stats:* (HASH) + ml_urls:* (LIST <= 64)"]
+        RK_Met["metrics:ts:* (HASH) + metrics:gateway:events (LIST <= 500)"]
         RK_Cfg["gateway:config (JSON)"]
     end
 
     subgraph Admin["Security Command Center (React 19 + Vite)"]
-        UI["6 Lazy Routes (IST UI)\nX-Admin-Key Unlock"]
+        UI["6 Lazy Routes (IST UI) + X-Admin-Key Auth"]
     end
 
     C --> T1
     T1 -- "Allowed" --> Proxy
-    Proxy --> Upstream["Configured UPSTREAM_BASE_URL\n(via pooled httpx.AsyncClient)"]
+    Proxy --> Upstream["UPSTREAM_BASE_URL (pooled httpx.AsyncClient)"]
     Proxy -. "Post-Response" .-> T2
 
     T1 <--> RK_Block
